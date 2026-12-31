@@ -6,7 +6,7 @@ Files come directly from ORF, so nothing is recorded and several shows can be sa
 ## Start
 
 Double-click `Start DRS Downloader.command`, or run `python3 drs_downloader.py`.
-A page opens at http://127.0.0.1:8020. It can only be reached from this computer.
+A page opens at http://127.0.0.1:8020. It can only be reached from this computer, unless you switch on network access.
 Stop with Ctrl+C in the Terminal window.
 Starting it again by hand works too: it stops an older version that is still running, and asks first if that one is busy.
 
@@ -24,6 +24,13 @@ If you change files in the clone by hand, updates stop until you undo that.
 
 To move to another computer, also copy the target folder. It holds the downloads, the followed shows and the exclude list.
 Quit the program on the old computer, or both download the same shows.
+
+## Network access
+
+Off by default. On the computer that runs the program, open "Settings", enter the addresses that may connect and switch it on.
+The page has no login of its own, so keep the list short, and put a login such as Cloudflare Access in front of a public name.
+The setting is kept in `drs-network.json` in the target folder and can only be changed on that computer.
+If a computer is refused, "Settings" shows its address and offers to allow it.
 
 ## Files
 

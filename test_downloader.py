@@ -1,14 +1,17 @@
 """Tests against a small stand-in for ORF. Run: python3 -m unittest"""
+import io
 import json
 import re
 import subprocess
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -465,6 +468,57 @@ class Recording(Following):
 
     def test_overlap(self):
         self.assertEqual(drs.overlap([[0, 5], [3, 8], [20, 30]], 2, 25), 11)
+
+
+class NetworkAccess(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.app = drs.App(self.root)
+        self.handler = drs.handler_for(self.app, 8020)
+
+    def ask(self, address, host="127.0.0.1:8020", path="/", body=None, token=True, **headers):
+        """Run one request as if it came from this address; returns the status code."""
+        handler = self.handler.__new__(self.handler)
+        handler.client_address, handler.path = (address, 5), path
+        handler.headers = Message()
+        for name, value in {"Host": host, **({"X-DRS-Token": self.app.token} if token else {}), **headers}.items():
+            handler.headers[name.replace("_", "-")] = value
+        data = json.dumps(body or {}).encode()
+        handler.headers["Content-Length"] = str(len(data))
+        handler.rfile, seen = io.BytesIO(data), []
+        handler.server = types.SimpleNamespace(shutdown=lambda: None)
+        handler.send = lambda code, *rest: seen.append(code)
+        (handler.do_GET if body is None else handler.do_POST)()
+        return seen[0]
+
+    def test_who_gets_in(self):
+        self.assertEqual(self.ask("127.0.0.1"), 200)
+        self.assertEqual(self.ask("192.168.1.20"), 403)                             # off
+        self.app.network.set(True, ["192.168.1.20", "10.0.0.0/24"])
+        self.assertEqual(self.ask("192.168.1.20", "drs.example.com"), 200)          # the tunnel, with its public name
+        self.assertEqual(self.ask("192.168.1.21"), 403)
+        self.assertEqual(self.ask("10.0.0.7", "192.168.1.5:8020"), 200)
+        self.assertEqual(self.ask("10.0.0.7", "evil.example"), 403)                 # any browser in a range
+        self.assertEqual(self.ask("127.0.0.1", "evil.example"), 403)
+        self.assertEqual(self.ask("192.168.1.20", path="/api/status", token=False), 403)
+        self.assertEqual(self.app.network.view(8020)["refused"], ["192.168.1.21"])
+
+    def test_only_the_own_computer_changes_it(self):
+        change = {"on": True, "allow": ["192.168.1.20"]}
+        self.assertEqual(self.ask("127.0.0.1", path="/api/network", body=change), 200)
+        self.assertTrue(self.app.network.on and self.app.network.changed)
+        for sender in ({"address": "192.168.1.20"}, {"address": "127.0.0.1", "Cf_Ray": "x"}):
+            self.assertEqual(self.ask(path="/api/network", body={"on": True, "allow": ["10.0.0.0/8"]}, **sender), 400)
+        self.assertEqual(drs.Network(self.root).view(1)["allow"], ["192.168.1.20"])     # kept after a restart
+
+    def test_addresses(self):
+        for bad in ("0.0.0.0/0", "8.8.8.8", "192.168.0.0/8", "mm", "::1"):
+            self.assertRaises(ValueError, drs.Network.parse, bad)
+        self.assertRaises(ValueError, self.app.network.set, True, [" "])
+        self.app.network.file.write_text('{"on": true, "allow": ["0.0.0.0/0"]}', encoding="utf-8")
+        self.assertFalse(drs.Network(self.root).on)
 
 
 class Small(unittest.TestCase):

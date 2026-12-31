@@ -41,6 +41,9 @@ button.follow { min-height:30px; padding:2px 10px; margin:4px 0; font-size:14px;
 .slots { display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-size:14px; color:var(--soft); margin-top:6px; }
 .slots button { min-height:30px; padding:2px 10px; font-size:14px; text-decoration:line-through; }
 .slots button[aria-pressed=true] { text-decoration:none; }
+.settings label { display:block; margin:14px 0 4px; }
+.settings input { width:100%; max-width:480px; padding:8px 12px; border:1px solid var(--line); border-radius:8px; background:var(--card); }
+.settings .line { display:flex; gap:10px; margin:12px 0; }
 h2 { font-size:18px; margin:22px 0 10px; }
 .side { text-align:right; font-size:14px; color:var(--soft); max-width:210px; }
 .saved { color:var(--ok); } .failed { color:var(--accent); }
@@ -87,7 +90,7 @@ h2 { font-size:18px; margin:22px 0 10px; }
   <div id="progress" role="status"></div>
 </div></div>
 <script>
-const TOKEN = "__TOKEN__", BUILD = "__BUILD__";
+const LOCAL = "__LOCAL__" === "yes", TOKEN = "__TOKEN__", BUILD = "__BUILD__";
 const $ = id => document.getElementById(id);
 let data = null, status = {jobs:{}, saved:{}, free:0}, day = null, view = "past", asking = false;
 const picked = new Set();
@@ -100,7 +103,7 @@ async function api(path, body) {
   let r;
   try {
     r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-DRS-Token": TOKEN}, body: body && JSON.stringify(body)});
-  } catch { throw new Error("The downloader is not running. Start it again, then reload this page."); }
+  } catch { throw new Error(LOCAL ? "The downloader is not running. Start it again, then reload this page." : "No answer from the downloader. Reload this page. If you have to log in again, that was all; otherwise the downloader is not running."); }
   if (r.status === 403) return renew();
   const answer = await r.json();
   if (!r.ok) throw new Error(answer.error);
@@ -204,6 +207,31 @@ function row(s) {
 }
 const searching = () => !!$("search").value.trim();
 const dayFull = (d, time) => dayName(d) + ", " + time;
+function settings() {
+  attempt(async () => {
+    const net = await api("/api/network"), list = $("list");
+    if (view !== "settings" || searching()) return;
+    const save = (on, allow) => attempt(async () => {
+      const was = net.on; await api("/api/network", {on, allow});
+      if (on !== was) await new Promise(r => setTimeout(r, 1500));      // it starts listening anew
+      settings();
+    });
+    const words = () => field.value.split(/[\s,;]+/).filter(Boolean);
+    const field = el("input"); field.type = "text"; field.id = "allow"; field.value = net.allow.join(", "); field.placeholder = "192.168.1.20";
+    const label = el("label", "", "Addresses that may connect, separated by commas"); label.htmlFor = "allow";
+    const main = el("button", net.on ? "" : "main", net.on ? "Save addresses" : "Switch on"); main.onclick = () => save(true, words());
+    const box = el("div", "settings"); box.append(el("h2", "", "Network access"),
+      el("p", "text", "Lets other computers open this page, for example the one that runs your Cloudflare tunnel. The page has no login, so only the addresses below get in. A range such as 192.168.1.0/24 allows a whole network."),
+      el("p", net.on ? "saved" : "", net.on ? `On. Address of this page in your network: ${net.address || "unknown"}` : "Off. Only this computer can open the page."), label, field);
+    const line = el("div", "line"); line.append(main);
+    if (net.on) { const off = el("button", "", "Switch off"); off.onclick = () => save(false, words()); line.append(off); }
+    box.append(line);
+    for (const a of net.refused) { const b = el("button", "", `Allow ${a}`); b.onclick = () => save(true, [...words(), a]);
+      const r = el("div", "item"); r.append(el("div", "", `${a} tried to connect and was refused.`), b); box.append(r); }
+    const again = el("button", "link", "Check again for refused computers"); again.onclick = settings; if (net.on) box.append(again);
+    list.replaceChildren(box);
+  });
+}
 function stopper(id) {
   const job = status.jobs["years:" + id];
   if (!job || job.state !== "recording") return [];
@@ -252,7 +280,7 @@ function target(by) {
   return at < 0 || to === at ? null : data.days[to];
 }
 function steps() {
-  $("steps").hidden = view === "follow" || searching() || !day;
+  $("steps").hidden = view === "follow" || view === "settings" || searching() || !day;
   if (!day) return;
   $("where").textContent = day === data.today ? "Today" : dayName(day);
   for (const b of $("steps").querySelectorAll("[data-step]")) b.disabled = !target(+b.dataset.step);
@@ -268,12 +296,12 @@ function draw() {
   const f = data.follows, count = f.series.length + f.episodes.length;
   const bad = f.series.reduce((n, s) => n + s.live.filter(l => liveText(l.id, l.over)[1]).length, 0)
     + f.episodes.filter(e => e.bad || (e.live && liveText(e.job, e.over)[1])).length;
-  $("views").replaceChildren(...[["past", "Past 30 days"], ["ahead", "Next 4 weeks"], ["follow", "Following" + (count ? ` (${count})` : "") + (bad ? `, ${bad} with a problem` : "")]].map(([v, text]) => {
+  $("views").replaceChildren(...[["past", "Past 30 days"], ["ahead", "Next 4 weeks"], ["follow", "Following" + (count ? ` (${count})` : "") + (bad ? `, ${bad} with a problem` : "")], ...(LOCAL ? [["settings", "Settings"]] : [])].map(([v, text]) => {
     const b = el("button", "", text); b.setAttribute("aria-pressed", v === view && !searching());
     b.onclick = () => { view = v; $("search").value = ""; asking = false; pickDay(); draw(); };
     return b;
   }));
-  const shown = view === "follow" && !searching() ? [] : daysOf(view);
+  const shown = (view === "follow" || view === "settings") && !searching() ? [] : daysOf(view);
   $("days").className = shown.length ? "weeks" : "";
   const heads = shown.length ? ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map(n => { const h = el("span", "", n); h.setAttribute("aria-hidden", "true"); return h; }) : [];
   $("days").replaceChildren(...heads, ...shown.map(d => {
@@ -285,6 +313,7 @@ function draw() {
   }));
   bar(); steps();
   if (view === "follow" && !searching()) return followed();
+  if (view === "settings" && !searching()) return $("allow") ? null : settings();      // keep what is being typed
   const list = $("list"), days = visible(); list.replaceChildren();
   if (days.some(d => d.shows.some(s => s.state === "later")))
     list.append(el("p", "note", "Tick a show that hasn’t aired yet and it is saved by itself after it airs. “Follow series” does that for every new episode."));
@@ -357,6 +386,7 @@ $("none").onclick = () => { picked.clear(); draw(); };
 $("clone").onclick = () => { if (!asking) { asking = true; bar(); return; } asking = false; const ids = cloneShows().map(s => s.id); bar(); start({ids, area:"clone"}); };
 $("clone").onblur = () => { asking = false; if (data) bar(); };
 $("cancel").onclick = () => attempt(async () => { await api("/api/cancel", {}); await poll(); });
+$("folder").hidden = !LOCAL;
 $("folder").onclick = () => attempt(() => api("/api/open", {}));
 $("reload").onclick = () => attempt(() => load(true));
 $("search").oninput = $("hidden").onchange = () => { if (data) draw(); };

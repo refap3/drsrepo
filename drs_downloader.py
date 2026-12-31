@@ -6,15 +6,18 @@ Needs Python 3.9 or newer and nothing else. Start it with
 and stop it with Ctrl+C. See README.md for the folders and file names.
 """
 import argparse
+import gzip
 import hashlib
 import html
 import http.client
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -55,6 +58,7 @@ STALL = 20                # seconds without data before the live stream is opene
 RECONNECT = 3             # seconds between attempts to open the live stream
 SHORTEST = 5              # seconds; a shorter recording counts as none
 KEEP_AWAKE = 3600         # seconds before a recording from which the Mac may not go to sleep by itself
+HOME_NETWORKS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")    # only these may be allowed in
 BRANCH = "downloader"     # the branch new versions come from
 PULL_EVERY = 600          # seconds between looks for a new version
 ATTEMPTS = 3
@@ -1020,6 +1024,75 @@ class Recorder:
             self.test = {"state": "failed", "text": f"The test failed: {explain(error)}"}
 
 
+# ---------- network access ----------
+
+class Network:
+    """Who may open the page from other computers. Off at first; kept in drs-network.json in the target folder."""
+
+    def __init__(self, root):
+        self.file = root / "drs-network.json"
+        data = read_json(self.file) or {}
+        self.on = data.get("on") is True
+        self.allow = []
+        for entry in data.get("allow", []):
+            try:
+                self.allow.append(self.parse(entry))
+            except ValueError as error:
+                print(f"network: {error}")
+        self.on = self.on and bool(self.allow)
+        self.refused = []           # newest last, for the page
+        self.changed = False        # the server has to listen on another address
+
+    @staticmethod
+    def parse(text):
+        """An address or a range of the home network. Everything else would open the page to strangers."""
+        try:
+            found = ipaddress.ip_network(str(text).strip(), strict=False)
+        except ValueError:
+            raise ValueError(f"“{text}” is not an address like 192.168.1.20 or a range like 192.168.1.0/24") from None
+        if found.version != 4 or not any(found.subnet_of(ipaddress.ip_network(n)) for n in HOME_NETWORKS):
+            raise ValueError(f"“{text}” is not an address of a home network")
+        return found
+
+    def set(self, on, allow):
+        allow = [self.parse(a) for a in allow if str(a).strip()]
+        if on and not allow:
+            raise ValueError("Enter at least one address that may connect")
+        self.changed = self.changed or on != self.on
+        self.on, self.allow = on, allow
+        self.refused = [a for a in self.refused if not self.entry(a)]
+        write_json(self.file, {"on": on, "allow": [self.show(a) for a in allow]})
+
+    @staticmethod
+    def show(entry):
+        return str(entry.network_address if entry.prefixlen == 32 else entry)
+
+    def entry(self, address):
+        """The narrowest entry that lets this address in, or None."""
+        ip = ipaddress.ip_address(address)
+        return max((a for a in self.allow if ip in a), key=lambda a: a.prefixlen, default=None)
+
+    def refuse(self, address):
+        if address not in self.refused:
+            self.refused = [*self.refused, address][-5:]
+            print(f"refused a connection from {address}")
+
+    @staticmethod
+    def own_address():
+        """This computer's address in the network. Nothing is sent."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            try:
+                probe.connect(("192.0.2.1", 9))
+                return probe.getsockname()[0]
+            except OSError:
+                return ""
+
+    def view(self, port):
+        own = self.own_address()
+        return {"on": self.on, "allow": [self.show(a) for a in self.allow], "refused": self.refused[::-1],
+                "address": f"http://{own}:{port}" if own else ""}
+
+
 # ---------- web page ----------
 
 class App:
@@ -1038,6 +1111,7 @@ class App:
         self.downloads = Downloads(self.library)
         self.follows = Follows(self.programme, self.downloads)
         self.recorder = Recorder(self.programme, self.follows, self.downloads)
+        self.network = Network(root)
 
     def start(self):
         threading.Thread(target=self.follows.run, daemon=True).start()
@@ -1116,8 +1190,10 @@ class App:
 
 def handler_for(app, port):
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    forwarded = ("Cf-Ray", "Cf-Connecting-Ip", "X-Forwarded-For", "Forwarded")
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30            # seconds for a silent connection
         def log_message(self, *args):
             pass
 
@@ -1125,14 +1201,30 @@ def handler_for(app, port):
             data = body.encode() if isinstance(body, str) else json.dumps(body, ensure_ascii=False).encode()
             self.send_response(code)
             self.send_header("Content-Type", kind + "; charset=utf-8")
+            if len(data) > 5000 and "gzip" in self.headers.get("Accept-Encoding", ""):
+                data = gzip.compress(data, 3)
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
 
+        def local(self):
+            """Is the page open on this very computer, and not through a tunnel that runs here?"""
+            return self.client_address[0] == "127.0.0.1" and not any(h in self.headers for h in forwarded)
+
         def allowed(self, need_token):
-            # Only this page may talk to the program, not other websites open in the same browser.
-            ok = self.headers.get("Host") in hosts
+            address, host = self.client_address[0], self.headers.get("Host", "")
+            ok = host in hosts
+            if address != "127.0.0.1":
+                entry = app.network.on and app.network.entry(address)
+                if not entry:
+                    app.network.refuse(address)
+                    self.send(403, {"error": f"{address} may not connect. Allow it on the downloader's own computer, under Settings."})
+                    return False
+                # Only this page may talk to the program, not a website that points its name at this computer.
+                # A single allowed address, such as a tunnel, may use any name.
+                ok = ok or entry.prefixlen == 32 or re.fullmatch(rf"[\d.]+:{port}", host) is not None
             if need_token:
                 ok = ok and secrets.compare_digest(self.headers.get("X-DRS-Token", ""), app.token)
             if not ok:
@@ -1143,15 +1235,29 @@ def handler_for(app, port):
             url = urllib.parse.urlsplit(self.path)
             if url.path == "/":
                 if self.allowed(False):
-                    self.send(200, app.page, "text/html")
+                    self.send(200, app.page.replace("__LOCAL__", "yes" if self.local() else "no"), "text/html")
             elif url.path == "/api/shows":
                 if self.allowed(True):
                     self.answer(lambda: app.listing("force" in url.query))
             elif url.path == "/api/status":
                 if self.allowed(True):
                     self.answer(app.status)
+            elif url.path == "/api/network":
+                if self.allowed(True) and self.only_local():
+                    self.answer(lambda: app.network.view(port))
             else:
                 self.send(404, {"error": "not found"})
+
+        def only_local(self):
+            if not self.local():
+                self.send(400, {"error": "Network access can only be changed on the downloader's own computer."})
+            return self.local()
+
+        def set_network(self, data):
+            app.network.set(bool(data["on"]), list(data["allow"]))
+            if app.network.changed:             # listen again on the other address, after this answer is out
+                threading.Timer(0.3, self.server.shutdown).start()
+            return app.network.view(port)
 
         def do_POST(self):
             if not self.allowed(True):
@@ -1166,11 +1272,16 @@ def handler_for(app, port):
                        "/api/stop": lambda d: app.recorder.cancel(str(d["id"])),
                        "/api/test": lambda d: app.recorder.start_test(),
                        "/api/slot": lambda d: app.follows.set_slot(str(d["name"]), str(d["slot"]), bool(d["on"])),
+                       "/api/network": self.set_network,
                        "/api/open": lambda d: app.open_folder()}
             action = actions.get(self.path)
             if not action:
                 return self.send(404, {"error": "not found"})
+            if self.path in ("/api/network", "/api/open") and not self.only_local():
+                return None
             length = int(self.headers.get("Content-Length") or 0)
+            if length > 1_000_000:
+                return self.send(413, {"error": "too much data"})
             data = json.loads(self.rfile.read(length) or b"{}")
             self.answer(lambda: action(data) or {})
 
@@ -1306,6 +1417,26 @@ def watch_for_update(app, every=5):
         seen = found
 
 
+def listen(port, network, tries=1):
+    """A server for this computer only, or for the network too."""
+    for left in reversed(range(tries)):
+        try:
+            return ThreadingHTTPServer(("0.0.0.0" if network else "127.0.0.1", port), BaseHTTPRequestHandler)
+        except OSError:
+            if not left:
+                raise
+            time.sleep(0.3)
+
+
+def answers(port):
+    # A Mac lets two programs share a port if one listens on 127.0.0.1 and the other on all addresses.
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        return True
+    except OSError:
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description="Pick Ö1 shows in the browser and save them as MP3.")
     parser.add_argument("--folder", type=Path, default=Path.home() / "Music" / "DRS-Test", help="where to save")
@@ -1321,7 +1452,9 @@ def main():
     server, found = None, ""
     for _ in range(2):
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", args.port), BaseHTTPRequestHandler)
+            if answers(args.port):
+                raise OSError("in use")
+            server = listen(args.port, False)
             break
         except OSError:
             found = found or stop_old(args.port)
@@ -1339,15 +1472,27 @@ def main():
               f"If it is another program, choose another port, for example: --port {args.port + 1}")
         return 1
     app = App(args.folder.expanduser().resolve())
+    if app.network.on:
+        server.server_close()
+        server = listen(args.port, True, 10)
     server.RequestHandlerClass = handler_for(app, args.port)
     app.start()
     if os.name == "posix":
         threading.Thread(target=watch_for_update, args=(app,), daemon=True).start()
     print(f"DRS downloader: {address}\nSaving to:      {app.library.root}\nFollowed shows download while this window is open. Stop with Ctrl+C.\n")
+    if app.network.on:
+        print(f"Open to the network for: {', '.join(app.network.show(a) for a in app.network.allow)}\n")
     if not args.no_browser:
         threading.Timer(0.5, webbrowser.open, [address]).start()
     try:
-        server.serve_forever()
+        while True:
+            server.serve_forever(0.1)
+            # It returns only when network access was switched on or off. Downloads go on meanwhile.
+            app.network.changed = False
+            server.server_close()
+            server = listen(args.port, app.network.on, 20)
+            server.RequestHandlerClass = handler_for(app, args.port)
+            print(f"network access is now {'on' if app.network.on else 'off'}")
     except KeyboardInterrupt:
         print("\nStopping ...")
         app.downloads.stopping = True
