@@ -1,0 +1,76 @@
+# DRS test downloader
+
+Pick Ö1 shows of the last 30 days in the browser and save them as MP3, or follow shows of the next 4 weeks.
+Files come directly from ORF, so nothing is recorded and several shows can be saved at once.
+
+## Start
+
+Double-click `Start DRS Downloader.command`, or run `python3 drs_downloader.py`.
+A page opens at http://127.0.0.1:8020. It can only be reached from this computer.
+Stop with Ctrl+C in the Terminal window.
+Starting it again by hand works too: it stops an older version that is still running, and asks first if that one is busy.
+
+Options: `--folder PATH` (default `~/Music/DRS-Test`), `--port NUMBER`, `--no-browser`.
+
+## Install and update
+
+```
+git clone --single-branch -b downloader https://github.com/refap3/drsrepo.git drs-downloader
+```
+
+Needs Python 3.9 or newer and git. In such a clone the program looks for a new version every 10 minutes and fetches it.
+Whenever its files change, it restarts by itself, but only after running downloads and recordings are finished.
+If you change files in the clone by hand, updates stop until you undo that.
+
+To move to another computer, also copy the target folder. It holds the downloads, the followed shows and the exclude list.
+Quit the program on the old computer, or both download the same shows.
+
+## Files
+
+| Button | Saved as |
+| --- | --- |
+| Download selected | `2026/12/30-Radiogeschichten_ Title.mp3`; the time is added if the name is taken |
+| Whole day to CLONE | `CLONE/2026/12/30-1105-Radiogeschichten_ Title.mp3`, including excluded shows |
+
+- Folders and names follow the archive that drsMOBILE reads. It shows `_ ` as `: `.
+- The date is the calendar date in Austria. ORF's day runs until about 6:00, so shows after midnight get the next date.
+- Each file is checked against ORF's stated length. Incomplete ones are tried 3 times, then marked as failed.
+- `drs-downloads.json` in the target folder lists what was saved, with both lengths.
+
+## Speed
+
+ORF sends each file at about 10 times playing speed, so a 30-minute show takes about 3 minutes.
+The program downloads 4 shows at once, and each keeps that speed.
+
+## Following shows
+
+- **Follow series** saves every episode that ends after you click. Variants count too: "Spielräume" includes "Spielräume Spezial".
+  If a series airs at several times, such as a late repeat, switch single times off under "Following".
+- **Tick a show that has not aired yet** to save just that one. Untick it to leave it out, also when you follow its series.
+  It is still found if ORF moves it or fills in its title later.
+- Followed shows are saved about 10 minutes after they end, in the year folders, while the program is running.
+  If it was off, it catches up on up to 30 days; ORF deletes each show 30 days after it aired. A sleeping computer downloads nothing.
+- A failed download is tried again after 10 minutes, then at growing intervals up to 6 hours.
+- A download you cancel is not started again by itself. The same goes for a file you delete.
+- `drs-follows.json` in the target folder holds the list.
+
+## Shows without a download
+
+ORF does not offer every show for download. Those are marked "Live only". If you follow one, it is recorded from ORF's live stream:
+
+- The computer must be on, awake and online while the show airs, and the program must be running.
+  The program stops a Mac from falling asleep from an hour before until the end, but a closed lid still sends it to sleep.
+- Recording runs from 2 minutes before the planned start to 3 minutes after the end, so expect a little of the neighbouring shows.
+- If the stream breaks off, it is opened again. If the program is restarted during the show, the recording goes on.
+  What is missing is shown next to the show.
+- "Test live recording for 1 minute" under "Following" writes `recording-test.mp3`.
+- Whether a show is live only comes from ORF. If ORF withdraws a download only after the show has aired, it cannot be recorded any more.
+
+## Exclude list
+
+`drs-excludes.txt` in the target folder, one entry per line. It starts as a copy of `exclude.txt`. A show is hidden if its series or title contains the entry.
+You can also exclude shows on the page.
+
+## Limits
+
+The ORF feed is undocumented and can change without notice. For private use only.

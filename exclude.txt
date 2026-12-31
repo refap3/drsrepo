@@ -1,0 +1,60 @@
+# One entry per line. A show is hidden if its series or title contains the entry.
+# Merged from the lists of the old DRS2.0, with the broken umlauts repaired.
+Nachrichten
+Guten Morgen Österreich
+Frühjournal
+Morgenjournal
+Mittagsjournal
+Journal um acht
+Journal um fünf
+Abendjournal
+Nachtjournal
+Mitternachtsjournal
+Sonntagsjournal
+Kulturjournal
+Gedanken für den Tag
+Kultur aktuell
+Österreich 1 heute
+Ö1 heute
+Leporello
+Pasticcio
+Vom Leben der Natur
+Konzert am Vormittag
+Schon gehört
+Ö1 bis zwei
+Wissen aktuell
+Von Tag zu Tag
+Ganz Ich - Wohlfühlen mit Ö1
+Apropos Oper
+Apropos Klassik
+Rudi! Radio für Kinder
+Religion aktuell
+Die Österreich 1 Klassiknacht
+Die Österreich 1 Klassikernacht
+Die Ö1 Klassiknacht
+help - Das Konsumentenmagazin
+help - das Ö1 Konsumentenmagazin
+Das evangelische Wort
+Erfüllte Zeit
+(in der Pause) Im Künstlerzimmer
+gehört.gewusst. Das Ö1 Kulturquiz
+Opernwerkstatt
+Motive - aus dem evangelischen Leben
+Kontext - Sachbücher und Themen
+Saldo - Das Wirtschaftsmagazin
+Intrada
+Heimspiel
+Die Ö1 Kinderuni
+Matinee
+Digital.Leben
+Betrifft: Geschichte
+Im Fokus: Religionen, Ethik und Soziales
+Das Wichtigste zu Tagesbeginn
+Programmwegweiser
+Des Cis
+Punkt eins
+Le week-end
+Protestantisches zur Zeit
+Ex libris
+Moment - Leben heute
+Ausgewählt

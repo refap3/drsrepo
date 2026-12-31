@@ -1,0 +1,1361 @@
+#!/usr/bin/env python3
+"""DRS test downloader: pick or follow Ö1 shows in the browser and save them as MP3.
+
+Needs Python 3.9 or newer and nothing else. Start it with
+    python3 drs_downloader.py
+and stop it with Ctrl+C. See README.md for the folders and file names.
+"""
+import argparse
+import hashlib
+import html
+import http.client
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from queue import Queue
+
+HERE = Path(__file__).resolve().parent
+FEED = "https://audioapi.orf.at/oe1/api/json/5.0/broadcasts?_o=oe1.orf.at"
+DAY_FEED = FEED.replace("?", "/{day}?")     # one day; ORF had 30 days back and about 8 weeks ahead
+LIVE = "https://orf-live.ors-shoutcast.at/oe1-q2a"      # 192 kbit/s, the same as the downloads
+ALLOWED_HOSTS = ("orf.at", "apa.at", "ors-shoutcast.at")   # the only places audio and show details may come from
+REQUIRE_HTTPS = True
+USER_AGENT = "DRS-Downloader/0.1"
+FEED_MAX_AGE = 300        # seconds before the show list is fetched again
+DAYS_AHEAD = 28
+DAYS_BACK = 30            # ORF deletes each show exactly 30 days after it aired
+PAST_MAX_AGE = 24 * 3600  # the same for days that are over
+PLAN_MAX_AGE = 6 * 3600   # seconds before a day outside the main feed is fetched again
+DAY_RETRY = 600           # seconds before a day that failed is asked for again
+CHECK_EVERY = 60          # seconds between looks for finished shows to download
+SETTLE = 600              # seconds after the end before a followed show is fetched
+FOLLOW_RETRY = 600        # seconds before a failed followed show is tried again; triples up to 6 hours
+PARALLEL = 4              # downloads at the same time; ORF sends each one at about 10 times playing speed
+LEAD = 120                # seconds a live recording starts before the planned time
+TAIL = 180                # seconds it goes on after the end; ORF is rarely more than a minute off
+RECORD_EVERY = 5          # seconds between looks for shows to record
+STALL = 20                # seconds without data before the live stream is opened again
+RECONNECT = 3             # seconds between attempts to open the live stream
+SHORTEST = 5              # seconds; a shorter recording counts as none
+KEEP_AWAKE = 3600         # seconds before a recording from which the Mac may not go to sleep by itself
+BRANCH = "downloader"     # the branch new versions come from
+PULL_EVERY = 600          # seconds between looks for a new version
+ATTEMPTS = 3
+RETRY_WAIT = 5            # seconds, multiplied by the attempt number
+MISSING_OK = 5            # seconds a file may be shorter than ORF's stated length
+MB_PER_MINUTE = 1.44      # 192 kbit/s, for size estimates only
+
+
+def build_number():
+    """Changes with every change to the program or its page."""
+    return hashlib.sha256(b"".join((HERE / n).read_bytes() for n in ("drs_downloader.py", "page.html"))).hexdigest()[:12]
+
+
+BUILD = build_number()
+
+
+# ---------- time, names, exclude list ----------
+
+def parse_time(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def vienna(moment):
+    """UTC to Austrian local time (EU summer time rule, so no time zone files are needed on Windows)."""
+    def last_sunday(month):
+        day = datetime(moment.year, month, 31, 1, tzinfo=timezone.utc)
+        return day - timedelta(days=(day.weekday() + 1) % 7)
+    moment = moment.astimezone(timezone.utc)
+    summer = last_sunday(3) <= moment < last_sunday(10)
+    return moment.astimezone(timezone(timedelta(hours=2 if summer else 1)))
+
+
+def plain(text):
+    """ORF text without HTML."""
+    text = re.sub(r"<br\s*/?>|</p>", " ", text or "", flags=re.I)
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]*>", "", text))).strip()
+
+
+UMLAUTS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss",
+                         "–": "-", "—": "-", "’": "'", "‘": "'"})
+
+
+def file_title(text):
+    """Title as a file name. ':' becomes '_', which drsMOBILE shows as ':' again."""
+    text = text.translate(UMLAUTS).replace("&", " und ").replace(":", "_").replace("/", "-")
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    text = re.sub(r"[^A-Za-z0-9 _\-.,'()!]", "", text)
+    return re.sub(r"\s+", " ", text)[:150].strip(" .") or "Untitled"
+
+
+def fold(text):
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+class Excludes:
+    """drs-excludes.txt: one entry per line; a show is hidden if its series or title contains an entry."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def entries(self):
+        try:
+            lines = self.path.read_text(encoding="utf-8-sig").splitlines()
+        except FileNotFoundError:
+            return []
+        return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+
+    def add(self, entry):
+        entry = re.sub(r"\s+", " ", entry).strip()
+        with self.lock:
+            if entry and fold(entry) not in map(fold, self.entries()):
+                old = self.path.read_text(encoding="utf-8-sig") if self.path.exists() else ""
+                if old and not old.endswith("\n"):
+                    old += "\n"
+                self.path.write_text(old + entry + "\n", encoding="utf-8")
+
+    def remove(self, entry):
+        with self.lock:
+            lines = self.path.read_text(encoding="utf-8-sig").splitlines()
+            self.path.write_text("".join(x + "\n" for x in lines if fold(x) != fold(entry)), encoding="utf-8")
+
+
+# ---------- ORF ----------
+
+def tls_context():
+    context = ssl.create_default_context()
+    if not context.cert_store_stats()["x509_ca"] and os.path.exists("/etc/ssl/cert.pem"):
+        context.load_verify_locations("/etc/ssl/cert.pem")   # python.org builds on a Mac come without certificates
+    return context
+
+
+def check_url(url):
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if not any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS):
+        raise ValueError(f"unexpected address in the ORF data: {host or url[:80]}")
+    if REQUIRE_HTTPS and parts.scheme != "https":
+        raise ValueError(f"unencrypted address in the ORF data: {host}")
+    return url
+
+
+class CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_url(url, timeout=30):
+    request = urllib.request.Request(check_url(url), headers={"User-Agent": USER_AGENT})
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls_context()), CheckedRedirects)
+    return opener.open(request, timeout=timeout)
+
+
+def get_json(url):
+    with open_url(url) as response:
+        data = json.load(response)
+    return data["payload"] if isinstance(data, dict) and "payload" in data else data
+
+
+class Show:
+    def __init__(self, raw, day):
+        self.id = str(raw["id"])
+        self.day = str(day)
+        self.href = raw["href"]
+        self.series = plain(raw.get("programTitle"))
+        self.title = plain(raw.get("title")) or self.series or "Untitled"
+        self.text = plain(raw.get("subtitle"))
+        self.start = parse_time(raw["start"])
+        self.end = parse_time(raw["end"])
+        self.planned = parse_time(raw.get("scheduledStart") or raw["start"])
+        self.offered = bool(raw.get("isOnDemand"))
+        self.expires = parse_time(raw["expiry"]) if raw.get("expiry") else None
+        self.program = str(raw.get("program") or "")
+        self.key = str(raw.get("programKey") or "")
+        self.running = raw.get("state") in ("S", "P")       # scheduled or on air
+
+    @property
+    def name(self):
+        if self.series and fold(self.series) not in fold(self.title):
+            return f"{self.series}: {self.title}"
+        return self.title
+
+    @property
+    def label(self):
+        """Name of the series. Until ORF fills in the episode, the series name is in the title."""
+        return self.series or self.title
+
+    @property
+    def slot(self):
+        return vienna(self.planned).strftime("%H:%M")
+
+    @property
+    def seconds(self):
+        return (self.end - self.start).total_seconds()
+
+    def state(self):
+        if self.end > datetime.now(timezone.utc):
+            return "later"
+        if self.expires and self.expires <= datetime.now(timezone.utc):
+            return "gone"
+        return "ready" if self.offered else "missing"
+
+
+class Programme:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.days = {}          # the main feed: today and the 7 days before
+        self.others = {}        # further days, one request each: day -> (shows, time loaded)
+        self.tried = {}         # day -> time of the last request, so a failing day is not asked for every minute
+        self.shows = {}
+        self.loaded = 0
+        self.busy = False       # further days are being fetched
+        self.problem = ""
+
+    def load(self, force=False):
+        with self.lock:
+            if force or not self.days or time.time() - self.loaded > FEED_MAX_AGE:
+                days = {str(d["day"]): [Show(b, d["day"]) for b in d["broadcasts"]] for d in get_json(FEED)}
+                self.days = days
+                # Keep shows that have left the list, because they may still be waiting in the queue.
+                self.shows.update({s.id: s for shows in days.values() for s in shows})
+                self.loaded = time.time()
+            return self.days
+
+    def load_others(self, force=False):
+        """Fetch the coming weeks and the older days, where missing or out of date."""
+        days = self.load()
+        first, today = (datetime.strptime(d, "%Y%m%d") for d in (min(days), max(days)))
+        wanted = [today + timedelta(days=n) for n in range(1, DAYS_AHEAD + 1)]
+        day = first - timedelta(days=1)
+        while day >= today - timedelta(days=DAYS_BACK):
+            wanted.append(day)
+            day -= timedelta(days=1)
+        wanted = [d.strftime("%Y%m%d") for d in wanted]
+        now = time.time()
+        due = [d for d in wanted if force or ((d not in self.others or now - self.others[d][1] > (PLAN_MAX_AGE if d > max(days) else PAST_MAX_AGE))
+                                              and now - self.tried.get(d, 0) > DAY_RETRY)]
+        self.tried.update(dict.fromkeys(due, now))
+
+        def fetch(day):
+            try:
+                return day, [Show(b, day) for b in get_json(DAY_FEED.format(day=day))], ""
+            except urllib.error.HTTPError as error:
+                if error.code in (404, 410) and day < min(days):
+                    return day, [], ""              # ORF has deleted this day
+                return day, None, explain(error)
+            except Exception as error:              # keep what we had and try again at the next check
+                return day, None, explain(error)
+        self.busy = bool(due)
+        try:
+            with ThreadPoolExecutor(4) as pool:
+                results = list(pool.map(fetch, due))
+        finally:
+            self.busy = False
+        with self.lock:
+            for day, shows, _ in results:
+                if shows or (shows is not None and day < min(days)):
+                    self.others[day] = (shows, time.time())
+                    self.shows.update({s.id: s for s in shows})
+            self.others = {d: v for d, v in self.others.items() if d in wanted}
+        if due:
+            errors = [e for day, shows, e in results
+                      if shows is None or (not shows and day > max(days))]
+            self.problem = max(errors, default="") or ("ORF sent an empty day" if errors else "")
+
+    def all_days(self):
+        with self.lock:
+            return {**{d: shows for d, (shows, _) in self.others.items()}, **self.days}
+
+
+# ---------- MP3 ----------
+
+BITRATES = {1: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),
+            2: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)}
+RATES = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+
+
+def id3_size(head):
+    if len(head) >= 10 and head[:3] == b"ID3":
+        return 10 + (head[6] << 21 | head[7] << 14 | head[8] << 7 | head[9])
+    return 0
+
+
+def frame(data, pos):
+    """(length in bytes, length in seconds) of the MP3 frame at pos, or None."""
+    if pos + 4 > len(data) or data[pos] != 0xFF or data[pos + 1] & 0xE0 != 0xE0:
+        return None
+    version, layer = data[pos + 1] >> 3 & 3, data[pos + 1] >> 1 & 3
+    rate, freq, pad = data[pos + 2] >> 4, data[pos + 2] >> 2 & 3, data[pos + 2] >> 1 & 1
+    if version == 1 or layer != 1 or rate in (0, 15) or freq == 3:
+        return None
+    hertz = RATES[version][freq]
+    kbit = BITRATES[1 if version == 3 else 2][rate]
+    samples = 1152 if version == 3 else 576
+    return samples // 8 * kbit * 1000 // hertz + pad, samples / hertz
+
+
+def mp3_seconds(path):
+    """Real playing time, counted frame by frame."""
+    data = path.read_bytes()
+    pos, total = id3_size(data[:10]), 0.0
+    while pos + 4 <= len(data):
+        found = frame(data, pos)
+        if found:
+            if pos + found[0] > len(data):
+                break                       # the last frame was cut off
+            total += found[1]
+            pos += found[0]
+        else:
+            pos = data.find(b"\xff", pos + 1)
+            if pos < 0:
+                break
+    return total
+
+
+def id3_tag(show):
+    def entry(name, body):
+        return name.encode() + len(body).to_bytes(4, "big") + b"\0\0" + body
+
+    def text(name, value):
+        return entry(name, b"\1" + value.encode("utf-16"))
+    aired = vienna(show.planned)
+    body = (text("TIT2", show.title) + text("TALB", show.series or show.title) + text("TPE1", "Ö1")
+            + text("TYER", str(aired.year)) + text("TDAT", aired.strftime("%d%m"))
+            + entry("COMM", b"\1ger" + "".encode("utf-16") + b"\0\0" + show.text.encode("utf-16")))
+    size = len(body)
+    return b"ID3\3\0\0" + bytes(size >> shift & 0x7F for shift in (21, 14, 7, 0)) + body
+
+
+# ---------- downloads ----------
+
+class Cancelled(Exception):
+    pass
+
+
+def write_json(path, data):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    temp.replace(path)
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        path.replace(path.with_suffix(".damaged.json"))
+        return None
+
+
+class Library:
+    """Remembers what was saved where, in drs-downloads.json inside the target folder."""
+
+    def __init__(self, root):
+        self.root = root
+        self.file = root / "drs-downloads.json"
+        self.lock = threading.RLock()
+        self.reserved = set()
+        root.mkdir(parents=True, exist_ok=True)
+        self.saved = read_json(self.file) or {}
+
+    def path_of(self, key):
+        with self.lock:
+            entry = self.saved.get(key)
+        path = self.root / entry["file"] if entry else None
+        return path if path and path.is_file() else None
+
+    def reserve(self, show, area):
+        """A free file name; the caller must call release()."""
+        aired = vienna(show.planned)
+        folder = self.root / ("CLONE" if area == "clone" else "") / aired.strftime("%Y") / aired.strftime("%m")
+        title = file_title(show.name)
+        timed = aired.strftime("%d-%H%M-") + title
+        names = [timed] if area == "clone" else [aired.strftime("%d-") + title, timed]
+        names += [f"{timed} ({n})" for n in range(2, 100)]
+        with self.lock:
+            for name in names:
+                path = folder / (name + ".mp3")
+                if not path.exists() and path not in self.reserved:
+                    self.reserved.add(path)
+                    return path
+        raise OSError("no free file name")
+
+    def release(self, path):
+        with self.lock:
+            self.reserved.discard(path)
+
+    def add(self, key, show, path, seconds, **more):
+        with self.lock:
+            self.saved[key] = {"file": path.relative_to(self.root).as_posix(), "show": show.name,
+                               "aired": vienna(show.planned).isoformat(), "orf_seconds": round(show.seconds),
+                               "file_seconds": round(seconds, 1), "bytes": path.stat().st_size,
+                               "saved": datetime.now().astimezone().isoformat(timespec="seconds"), **more}
+            write_json(self.file, self.saved)
+
+
+class Downloads:
+    def __init__(self, library):
+        self.library = library
+        self.jobs = {}
+        self.lock = threading.Lock()
+        self.queue = Queue()
+        self.stopping = False
+        for _ in range(PARALLEL):
+            threading.Thread(target=self.work, daemon=True).start()
+
+    def add(self, show, area):
+        key = f"{area}:{show.id}"
+        with self.lock:
+            job = self.jobs.get(key)
+            if self.library.path_of(key) or (job and job["state"] in ("waiting", "loading")):
+                return False
+            job = {"key": key, "show": show, "area": area, "state": "waiting", "done": 0, "started": 0,
+                   "error": "", "cancel": False, "ended": 0}
+            self.jobs[key] = job
+        self.queue.put(job)
+        return True
+
+    def cancel(self):
+        with self.lock:
+            for job in self.jobs.values():
+                if job["state"] in ("waiting", "loading"):
+                    job["cancel"] = True
+
+    def view(self):
+        with self.lock:
+            return {k: {"state": j["state"], "done": round(j["done"], 3), "left": self.left(j), "error": j["error"]}
+                    for k, j in self.jobs.items()}
+
+    @staticmethod
+    def left(job):
+        """Seconds to go, once there is enough data to tell."""
+        spent = time.time() - job["started"]
+        if job["state"] != "loading" or spent < 5 or job["done"] < 0.01:
+            return None
+        return round(spent * (1 - job["done"]) / job["done"])
+
+    def work(self):
+        while True:
+            job = self.queue.get()
+            try:
+                self.run(job)
+                job["state"] = "saved"
+            except Cancelled:
+                job["state"] = "cancelled"
+            except Exception as error:          # one bad show must not stop the others
+                job["state"], job["error"] = "failed", explain(error)
+                print(f"FAILED  {job['show'].name}: {job['error']}")
+            finally:
+                job["ended"] = time.time()
+
+    def run(self, job):
+        show = job["show"]
+        target = self.library.reserve(show, job["area"])
+        part = target.with_name(target.name + ".part")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            for attempt in range(1, ATTEMPTS + 1):
+                self.check(job)
+                job["done"], job["started"], job["state"] = 0, time.time(), "loading"
+                try:
+                    seconds = self.fetch(job, part)
+                    took = max(0.1, time.time() - job["started"])       # TEMPORARY speed factor
+                    break
+                except (urllib.error.URLError, OSError, EOFError) as error:
+                    code = getattr(error, "code", None)
+                    gone = code is not None and 400 <= code < 500 and code not in (408, 429)
+                    disk = getattr(error, "errno", None) in (13, 28, 30)
+                    if attempt == ATTEMPTS or gone or disk:
+                        raise
+                    print(f"retry   {show.name}: {explain(error)}")
+                    self.pause(job, RETRY_WAIT * attempt)
+            self.check(job)
+            part.replace(target)
+            aired = show.planned.timestamp()
+            os.utime(target, (aired, aired))    # file date = air date, as in the old system
+            self.library.add(job["key"], show, target, seconds,
+                             download_seconds=round(took, 1), attempts=attempt)         # TEMPORARY speed factor
+            print(f"saved   {target.relative_to(self.library.root)} ({seconds / took:.2f}x)")
+        finally:
+            self.library.release(target)
+            part.unlink(missing_ok=True)
+
+    def check(self, job):
+        if job["cancel"] or self.stopping:
+            raise Cancelled
+
+    def pause(self, job, seconds):
+        until = time.time() + seconds
+        while time.time() < until:
+            self.check(job)
+            time.sleep(0.2)
+
+    def fetch(self, job, part):
+        show = job["show"]
+        streams = get_json(show.href + "?_o=oe1.orf.at").get("streams") or []
+        if not streams:
+            raise ValueError("ORF offers no audio for this show")
+        expected = sum(s["duration"] for s in streams) / 1000
+        guess = max(1, expected / 60 * MB_PER_MINUTE * 1e6)
+        written = 0
+        with part.open("wb") as out:
+            out.write(id3_tag(show))
+            for stream in streams:
+                url = re.sub(r"\{[^}]*\}", "", stream["urls"]["progressive"])
+                with open_url(url) as response:
+                    kind = response.headers.get_content_type()
+                    if not (kind.startswith("audio/") or kind == "application/octet-stream"):
+                        raise EOFError(f"ORF sent {kind} instead of audio")
+                    size = response.headers.get("Content-Length")
+                    if size and len(streams) == 1:
+                        guess = max(1, int(size))
+                    got, skip = 0, None
+                    while True:
+                        self.check(job)
+                        block = response.read(1 << 16)
+                        if not block:
+                            break
+                        got += len(block)
+                        written += len(block)
+                        if skip is None:
+                            skip = id3_size(block[:10])    # drop ORF's own tag, ours is already there
+                        cut = min(skip, len(block))
+                        skip -= cut
+                        out.write(block[cut:])
+                        job["done"] = min(0.99, written / guess)
+                    if size and got < int(size):
+                        raise EOFError("the connection ended early")
+        seconds = mp3_seconds(part)
+        if seconds < expected - MISSING_OK:
+            raise EOFError(f"incomplete: {seconds / 60:.1f} of {expected / 60:.1f} minutes arrived")
+        return seconds
+
+
+def explain(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return "no longer available at ORF" if error.code in (404, 410) else f"ORF answered with error {error.code}"
+    if isinstance(error, urllib.error.URLError):
+        return f"no connection to ORF ({error.reason})"
+    if getattr(error, "errno", None) == 28:
+        return "the disk is full"
+    return str(error) or type(error).__name__
+
+
+# ---------- followed shows ----------
+
+class Follows:
+    """Series and single episodes to download by themselves, in drs-follows.json inside the target folder."""
+
+    def __init__(self, programme, downloads):
+        self.programme, self.downloads, self.library = programme, downloads, downloads.library
+        self.file = self.library.root / "drs-follows.json"
+        self.lock = threading.RLock()
+        data = read_json(self.file) or {}
+        self.series = data.get("series", [])
+        self.episodes = data.get("episodes", [])
+        self.skipped = data.get("skipped", [])      # cancelled by hand, so not fetched again
+        self.open = data.get("recording", {})       # unfinished recordings: show id -> {"file", "spans"}
+        self.tries = {}
+        self.wake = threading.Event()
+        self.force = False
+
+    def save(self):
+        write_json(self.file, {"series": self.series, "episodes": self.episodes, "skipped": self.skipped,
+                               "recording": self.open})
+
+    # --- changes from the page
+
+    def add(self, kind, show):
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.lock:
+            if kind == "series" and not any(fold(s["name"]) == fold(show.label) for s in self.series):
+                self.series.append({"name": show.label, "program": show.program, "since": now, "skip": []})
+            elif kind == "episode" and not any(e["id"] == show.id for e in self.episodes):
+                self.episodes.append({"id": show.id, "key": show.key, "label": show.label, "title": show.title,
+                                      "name": show.name, "start": show.planned.isoformat()})
+            if show.id in self.skipped:
+                self.skipped.remove(show.id)
+            self.save()
+        self.wake.set()
+
+    def remove(self, kind, which):
+        with self.lock:
+            if kind == "series":
+                self.series = [s for s in self.series if s["name"] != which]
+            else:
+                self.episodes = [e for e in self.episodes if e["id"] != which]
+            self.save()
+
+    def pick(self, show, on):
+        """The tick box of a show that has not aired: follow it, or leave it out of a followed series."""
+        with self.lock:
+            by_series = any(self.wants(f, show) for f in self.series)
+            if on:
+                if show.id in self.skipped:
+                    self.skipped.remove(show.id)
+                if not by_series:
+                    self.add("episode", show)
+            else:
+                self.episodes = [e for e in self.episodes if e["id"] != show.id]
+                if by_series and show.id not in self.skipped:
+                    self.skipped.append(show.id)
+            self.save()
+        self.wake.set()
+
+    def set_slot(self, name, slot, on):
+        with self.lock:
+            for s in self.series:
+                if s["name"] == name:
+                    s["skip"] = sorted(set(s["skip"]) - {slot} | (set() if on else {slot}))
+            self.save()
+        self.wake.set()
+
+    # --- matching
+
+    @staticmethod
+    def belongs(series, show):
+        """Same series name, or a variant ORF runs under the same programme number ("Spielräume Spezial")."""
+        name, label = fold(series["name"]), fold(show.label)
+        return label == name or (show.program == series["program"] and label.startswith(name)
+                                 and not label[len(name)].isalnum())
+
+    def wants(self, series, show):
+        return (self.belongs(series, show) and show.slot not in series["skip"]
+                and show.end > parse_time(series["since"]))
+
+    @staticmethod
+    def find(episode, shows):
+        """The followed episode in the current programme, also if ORF gave it another number or time."""
+        start = parse_time(episode["start"])
+        same = [s for s in shows if fold(s.label) == fold(episode["label"])]
+        titled = [s for s in same if s.series and fold(s.title) == fold(episode["title"])]
+        for choice in ([s for s in shows if s.id == episode["id"]],
+                       [s for s in shows if s.key and s.key == episode["key"]],
+                       titled,
+                       [s for s in same if s.planned == start]):
+            if choice:
+                return min(choice, key=lambda s: abs(s.planned - start))
+        return None
+
+    def wanted(self, shows):
+        """Every show that a followed series or episode asks for."""
+        with self.lock:
+            found = {s.id: s for s in shows if any(self.wants(f, s) for f in self.series)}
+            for episode in self.episodes:
+                show = self.find(episode, shows)
+                if show:
+                    found[show.id] = show
+        return [s for s in found.values() if s.id not in self.skipped]
+
+    # --- the regular check
+
+    def check(self):
+        force, self.force = self.force, False
+        self.programme.load()
+        self.programme.load_others(force)
+        shows = [s for day in self.programme.all_days().values() for s in day]
+        now = datetime.now(timezone.utc)
+        with self.lock:
+            before = json.dumps([self.episodes, self.skipped])
+            wanted = [s for s in shows if any(self.wants(f, s) for f in self.series)]
+            for episode in self.episodes:
+                show = self.find(episode, shows)
+                if show:
+                    if show.id != episode["id"]:
+                        episode["id"], episode["key"] = show.id, show.key
+                    episode["start"] = show.planned.isoformat()
+                    wanted.append(show)
+            # Saved episodes leave the list after a week.
+            self.episodes = [e for e in self.episodes if not (
+                "years:" + e["id"] in self.library.saved and now - parse_time(e["start"]) > timedelta(days=7))]
+            for show in wanted:
+                job = self.downloads.jobs.get("years:" + show.id)
+                if job and job["state"] == "cancelled" and show.id not in self.skipped:
+                    self.skipped.append(show.id)
+                if self.due(show, job, now):
+                    self.downloads.add(show, "years")
+            if json.dumps([self.episodes, self.skipped]) != before:
+                self.save()
+
+    def due(self, show, job, now):
+        over = (now - show.end).total_seconds()
+        # A file that was saved once and then deleted by the user is not fetched again.
+        if (show.state() != "ready" or over < SETTLE or (show.running and over < 6 * 3600)
+                or show.id in self.skipped or "years:" + show.id in self.library.saved):
+            return False
+        if job:
+            if job["state"] != "failed":
+                return False
+            tries = self.tries.get(show.id, 0)
+            if time.time() - job["ended"] < min(6 * 3600, FOLLOW_RETRY * 3 ** min(tries, 5)):
+                return False
+            self.tries[show.id] = tries + 1
+        return True
+
+    def run(self):
+        told = ""
+        while True:
+            self.wake.clear()
+            try:
+                self.check()
+                problem = self.programme.problem
+            except Exception as error:      # for example no network; the next round tries again
+                problem = self.programme.problem = explain(error)
+            if problem and problem != told:
+                print(f"programme check: {problem}")
+            told = problem
+            self.wake.wait(CHECK_EVERY)
+
+    # --- for the page
+
+    def mark(self, show):
+        with self.lock:
+            return {"series": next((f["name"] for f in self.series if self.belongs(f, show)), None),
+                    "off": any(self.belongs(f, show) and show.slot in f["skip"] for f in self.series),
+                    "episode": any(e["id"] == show.id for e in self.episodes),
+                    "auto": show.id not in self.skipped and (any(self.wants(f, show) for f in self.series)
+                                                             or any(e["id"] == show.id for e in self.episodes))}
+
+    def view(self):
+        days = self.programme.all_days()
+        shows = sorted((s for day in days.values() for s in day), key=lambda s: s.planned)
+        now = datetime.now(timezone.utc)
+
+        def when(show):
+            return {"day": vienna(show.planned).strftime("%Y%m%d"), "time": show.slot}
+        with self.lock:
+            series = []
+            for f in self.series:
+                mine = [s for s in shows if self.belongs(f, s)]
+                coming = [s for s in mine if s.end > now and s.slot not in f["skip"] and s.id not in self.skipped]
+                slots = sorted({s.slot for s in mine if s.end > now} | set(f["skip"]))
+                series.append({"name": f["name"], "count": len(coming),
+                               "live": [{"id": s.id, "name": s.name, "over": s.end <= now, **when(s)}
+                                        for s in mine if self.wants(f, s) and not s.offered and s.id not in self.skipped],
+                               "slots": [{"time": t, "on": t not in f["skip"]} for t in slots],
+                               "next": {"name": coming[0].name, **when(coming[0])} if coming else None})
+            episodes = []
+            for e in self.episodes:
+                show = self.find(e, shows)
+                start = parse_time(e["start"])
+                note = ""
+                if not show:
+                    if "years:" + e["id"] in self.library.saved:
+                        pass
+                    elif start < now - timedelta(days=DAYS_BACK):
+                        note = "Too old, ORF has deleted it"
+                    elif vienna(start).strftime("%Y%m%d") in days:
+                        note = "No longer in ORF's programme"
+                elif not show.offered:
+                    pass                    # the page shows how the live recording is doing
+                elif show.id in self.skipped:
+                    note = "Cancelled"
+                elif fold(show.title) != fold(e["title"]):
+                    note = f"Announced as “{e['name']}” when you followed it"
+                episodes.append({"id": e["id"], "job": show.id if show else e["id"],
+                                 "name": show.name if show else e["name"], "over": (show.end if show else start) <= now, "note": note,
+                                 "live": bool(show and not show.offered),
+                                 "bad": note.startswith(("No longer", "Too old")),
+                                 **(when(show) if show else {"day": vienna(start).strftime("%Y%m%d"),
+                                                             "time": vienna(start).strftime("%H:%M")})})
+            return {"series": sorted(series, key=lambda x: fold(x["name"])),
+                    "episodes": sorted(episodes, key=lambda x: (x["day"], x["time"]))}
+
+
+# ---------- live recording ----------
+
+def overlap(spans, start, end):
+    """Seconds between start and end that are covered by the spans."""
+    covered, done = 0, start
+    for a, b in sorted(spans):
+        a, b = max(a, done), min(b, end)
+        if b > a:
+            covered, done = covered + b - a, b
+    return covered
+
+
+def capture(path, spans, until, stopped, progress=lambda: None):
+    """Append the live stream to path until the time until() gives. Opens it again whenever it breaks off.
+
+    spans collects [first, last] times with sound. Returns the last problem, or "".
+    """
+    problem = ""
+    with path.open("ab") as out:
+        while time.time() < until() and not stopped():
+            span = None
+            try:
+                with open_url(LIVE, STALL) as response:
+                    kind = response.headers.get_content_type()
+                    if not kind.startswith("audio/"):
+                        raise EOFError(f"ORF sent {kind} instead of audio")
+                    while time.time() < until() and not stopped():
+                        block = response.read1(1 << 14)
+                        now = time.time()
+                        if not block:
+                            raise EOFError("the live stream ended")
+                        if span and now - span[1] > STALL:
+                            raise EOFError("the computer was asleep")
+                        if not span:
+                            span = [now, now]
+                            spans.append(span)
+                        span[1] = now
+                        out.write(block)
+                        progress()
+            except (urllib.error.URLError, OSError, EOFError, http.client.HTTPException) as error:
+                if getattr(error, "errno", None) in (13, 28, 30):
+                    raise                       # the disk is full or not writable
+                if explain(error) != problem:
+                    print(f"live stream: {explain(error)}; opening it again")
+                problem = explain(error)
+                pause = time.time() + RECONNECT
+                while time.time() < min(pause, until()) and not stopped():
+                    time.sleep(0.1)
+    return problem
+
+
+class Recorder:
+    """Records followed shows that ORF does not offer for download."""
+
+    def __init__(self, programme, follows, downloads):
+        self.programme, self.follows, self.downloads = programme, follows, downloads
+        self.library = downloads.library
+        self.awake = None
+        self.test = {"state": "", "text": ""}
+
+    def shows(self):
+        return [s for day in self.programme.all_days().values() for s in day]
+
+    def run(self):
+        while not self.downloads.stopping:
+            try:
+                self.check()
+            except Exception as error:          # one bad round must not end the recording service
+                print(f"recording: {explain(error)}")
+            time.sleep(RECORD_EVERY)
+
+    def check(self):
+        now, jobs = time.time(), self.downloads.jobs
+        shows = self.shows()
+        soon = False
+        for show in self.follows.wanted(shows):
+            job = jobs.get("years:" + show.id)
+            if show.offered or "years:" + show.id in self.library.saved or (job and job["state"] == "recording"):
+                continue
+            start, end = show.planned.timestamp(), show.end.timestamp()
+            soon = soon or now < end and start - now < KEEP_AWAKE
+            if start - LEAD <= now < end and not (job and now - job["ended"] < 60):
+                self.begin(show)
+        self.keep_awake(soon or self.busy())
+        # Left over from a run that was stopped in the middle of a show that has ended by now.
+        for show in shows:
+            job = jobs.get("years:" + show.id)
+            if show.id in self.follows.open and show.end.timestamp() + TAIL < now and not (
+                    job and job["state"] == "recording"):
+                self.finish_old(show)
+
+    def busy(self):
+        return any(j["state"] == "recording" for j in list(self.downloads.jobs.values()))
+
+    def begin(self, show):
+        key = "years:" + show.id
+        job = {"key": key, "show": show, "area": "years", "state": "recording", "done": 0, "started": time.time(),
+               "error": "", "cancel": False, "ended": 0}
+        with self.downloads.lock:
+            self.downloads.jobs[key] = job
+        threading.Thread(target=self.work, args=(job,), daemon=True).start()
+
+    def open_part(self, show):
+        """Path and spans of the unfinished recording: the one from before a restart, or a new one."""
+        with self.follows.lock:
+            old = self.follows.open.get(show.id)
+            if old and (self.library.root / old["file"]).is_file():
+                return self.library.root / old["file"], self.old_spans(old)
+            path = self.library.reserve(show, "years")
+            self.library.release(path)
+            part = path.with_name(f"{path.name}.{show.id}.rec")
+            part.parent.mkdir(parents=True, exist_ok=True)
+            part.write_bytes(id3_tag(show))
+            spans = []
+            self.follows.open[show.id] = {"file": part.relative_to(self.library.root).as_posix(), "spans": spans}
+            self.follows.save()
+            return part, spans
+
+    def old_spans(self, entry):
+        """After a crash the end of the last span is missing; the file's own time tells it."""
+        spans = entry["spans"]
+        if spans:
+            spans[-1][1] = max(spans[-1][1], (self.library.root / entry["file"]).stat().st_mtime)
+        return spans
+
+    def work(self, job):
+        show = job["show"]
+        try:
+            part, spans = self.open_part(show)
+            print(f"recording live: {show.name}")
+            count = [len(spans)]
+
+            def until():
+                # ORF moves the end while a show is on air, so look at the newest programme.
+                current = self.programme.shows.get(show.id, show)
+                return max(show.end, current.end).timestamp() + TAIL
+
+            def progress():
+                first = show.planned.timestamp() - LEAD
+                job["done"] = max(0, min(0.99, (time.time() - first) / (until() - first)))
+                if len(spans) != count[0]:
+                    count[0] = len(spans)
+                    with self.follows.lock:
+                        self.follows.save()
+            problem = capture(part, spans, until, lambda: job["cancel"] or self.downloads.stopping, progress)
+            with self.follows.lock:
+                self.follows.save()
+            if job["cancel"]:
+                self.drop(show, part)
+                with self.follows.lock:
+                    self.follows.skipped.append(show.id)
+                    self.follows.save()
+                raise Cancelled
+            if self.downloads.stopping and time.time() < until():
+                raise Cancelled                 # goes on, or is finished, at the next start
+            self.finish(self.programme.shows.get(show.id, show), part, spans, problem)
+            job["state"] = "saved"
+        except Cancelled:
+            job["state"] = "cancelled"
+        except Exception as error:
+            job["state"], job["error"] = "failed", explain(error)
+            print(f"FAILED  {show.name}: {job['error']}")
+        finally:
+            job["ended"] = time.time()
+
+    def drop(self, show, part):
+        part.unlink(missing_ok=True)
+        with self.follows.lock:
+            self.follows.open.pop(show.id, None)
+            self.follows.save()
+
+    def finish(self, show, part, spans, problem=""):
+        seconds = mp3_seconds(part)
+        if not spans or seconds < SHORTEST:
+            self.drop(show, part)
+            raise EOFError("nothing could be recorded" + (f": {problem}" if problem else ""))
+        length = show.seconds
+        heard = overlap(spans, show.start.timestamp(), show.end.timestamp())
+        # Less sound in the file than time on the stream means that some of it got lost on the way.
+        lost = max(0, sum(b - a for a, b in spans) - seconds - 30)
+        missing = min(length, max(0, length - heard) + lost)
+        target = self.library.reserve(show, "years")
+        try:
+            part.replace(target)
+        finally:
+            self.library.release(target)
+        os.utime(target, (show.planned.timestamp(),) * 2)
+        self.library.add("years:" + show.id, show, target, seconds, recorded=True, missing_seconds=round(missing))
+        with self.follows.lock:
+            self.follows.open.pop(show.id, None)
+            self.follows.save()
+        print(f"recorded {target.relative_to(self.library.root)}"
+              + (f" (about {missing / 60:.0f} min missing)" if missing >= 30 else ""))
+
+    def finish_old(self, show):
+        entry = self.follows.open[show.id]
+        part = self.library.root / entry["file"]
+        if not part.is_file():
+            with self.follows.lock:
+                self.follows.open.pop(show.id)
+                self.follows.save()
+            return
+        self.finish(show, part, self.old_spans(entry))
+
+    def keep_awake(self, on):
+        if sys.platform != "darwin":
+            return
+        if on and (self.awake is None or self.awake.poll() is not None):
+            self.awake = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+        elif not on and self.awake:
+            self.awake.terminate()
+            self.awake.wait()
+            self.awake = None
+
+    def cancel(self, number):
+        job = self.downloads.jobs.get("years:" + number)
+        if job and job["state"] == "recording":
+            job["cancel"] = True
+
+    def start_test(self, length=60):
+        if self.test["state"] != "running":
+            self.test = {"state": "running", "text": "Recording for a minute …"}
+            threading.Thread(target=self.run_test, args=(length,), daemon=True).start()
+
+    def run_test(self, length):
+        path, spans = self.library.root / "recording-test.mp3", []
+        try:
+            path.unlink(missing_ok=True)
+            stop = time.time() + length
+            problem = capture(path, spans, lambda: stop, lambda: self.downloads.stopping)
+            seconds = mp3_seconds(path)
+            if seconds < length * 0.8 or problem:
+                raise EOFError(f"{problem or 'the sound is too short'}; {seconds:.0f} seconds arrived")
+            self.test = {"state": "ok", "text": "It works. Listen to recording-test.mp3 in the folder."}
+        except Exception as error:
+            self.test = {"state": "failed", "text": f"The test failed: {explain(error)}"}
+
+
+# ---------- web page ----------
+
+class App:
+    def __init__(self, root):
+        self.token = secrets.token_urlsafe(16)
+        # Read once, so that a program still running after an update keeps the page that belongs to it.
+        self.page = (HERE / "page.html").read_text(encoding="utf-8").replace(
+            "__TOKEN__", self.token).replace("__BUILD__", BUILD)
+        self.programme = Programme()
+        self.library = Library(root)
+        # The list belongs to the user, so it lives with the downloads; exclude.txt is only what it starts with.
+        excludes = root / "drs-excludes.txt"
+        if not excludes.exists() and (HERE / "exclude.txt").exists():
+            shutil.copyfile(HERE / "exclude.txt", excludes)
+        self.excludes = Excludes(excludes)
+        self.downloads = Downloads(self.library)
+        self.follows = Follows(self.programme, self.downloads)
+        self.recorder = Recorder(self.programme, self.follows, self.downloads)
+
+    def start(self):
+        threading.Thread(target=self.follows.run, daemon=True).start()
+        threading.Thread(target=self.recorder.run, daemon=True).start()
+
+    def listing(self, force):
+        feed = self.programme.load(force)
+        if force:
+            self.follows.force = True
+            self.follows.wake.set()
+        today = max(feed)
+        entries = [(e, fold(e)) for e in self.excludes.entries()]
+        result = []
+        for day, shows in sorted(self.programme.all_days().items()):
+            rows = []
+            for s in shows:
+                if s.state() == "gone":
+                    continue
+                name, follow = fold(f"{s.series} {s.title}"), self.follows.mark(s)
+                hidden = next((e for e, f in entries if f in name), None)
+                rows.append({"id": s.id, "time": s.slot, "series": s.series, "label": s.label,
+                             "title": s.title, "name": s.name, "text": s.text, "seconds": round(s.seconds),
+                             "state": s.state(), "until": s.expires and s.expires.isoformat(), "offered": s.offered, "follow": follow,
+                             "hiddenBy": None if follow["series"] or follow["episode"] else hidden})
+            if not rows:
+                continue
+            result.append({"day": day, "ahead": day > today, "shows": rows})
+        return {"days": result, "today": today, "folder": str(self.library.root), "mbPerMinute": MB_PER_MINUTE,
+                "follows": self.follows.view()}
+
+    def status(self):
+        with self.library.lock:
+            saved = {k: v["file"] for k, v in self.library.saved.items()}
+            recorded = {k: v["missing_seconds"] for k, v in self.library.saved.items() if v.get("recorded")}
+            # TEMPORARY speed factor: playing time divided by download time of the attempt that worked
+            speed = {k: [v["file_seconds"] / v["download_seconds"], v["attempts"]]
+                     for k, v in self.library.saved.items() if v.get("download_seconds")}
+        saved = {k: f for k, f in saved.items() if (self.library.root / f).is_file()}
+        # The page loads the list again when "version" changes.
+        version = f"{self.programme.loaded}/{len(self.programme.others)}/" \
+                  f"{max((t for _, t in list(self.programme.others.values())), default=0)}"
+        return {"jobs": self.downloads.view(), "speed": speed, "saved": saved, "recorded": recorded,
+                "test": self.recorder.test, "build": BUILD, "version": version,
+                "busy": self.programme.busy or self.follows.force, "problem": self.programme.problem, "free": shutil.disk_usage(self.library.root).free}
+
+    def download(self, data):
+        area = "clone" if data.get("area") == "clone" else "years"
+        shows = [self.programme.shows.get(str(i)) for i in data.get("ids", [])]
+        return {"added": sum(self.downloads.add(s, area) for s in shows if s and s.state() == "ready")}
+
+    def busy(self):
+        return (any(j["state"] in ("waiting", "loading", "recording") for j in self.downloads.view().values())
+                or self.recorder.test["state"] == "running")
+
+    def follow(self, data):
+        show = self.programme.shows.get(str(data["id"]))
+        if not show:
+            raise ValueError("this show is no longer in the list; reload it")
+        self.follows.add("episode" if data["kind"] == "episode" else "series", show)
+
+    def pick(self, data):
+        show = self.programme.shows.get(str(data["id"]))
+        if not show:
+            raise ValueError("this show is no longer in the list; reload it")
+        self.follows.pick(show, bool(data["on"]))
+
+    def open_folder(self):
+        root = str(self.library.root)
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", root])
+        elif os.name == "nt":
+            os.startfile(root)
+        else:
+            subprocess.Popen(["xdg-open", root])
+
+
+def handler_for(app, port):
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def send(self, code, body, kind="application/json"):
+            data = body.encode() if isinstance(body, str) else json.dumps(body, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", kind + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def allowed(self, need_token):
+            # Only this page may talk to the program, not other websites open in the same browser.
+            ok = self.headers.get("Host") in hosts
+            if need_token:
+                ok = ok and secrets.compare_digest(self.headers.get("X-DRS-Token", ""), app.token)
+            if not ok:
+                self.send(403, {"error": "not allowed; reload the page"})
+            return ok
+
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            if url.path == "/":
+                if self.allowed(False):
+                    self.send(200, app.page, "text/html")
+            elif url.path == "/api/shows":
+                if self.allowed(True):
+                    self.answer(lambda: app.listing("force" in url.query))
+            elif url.path == "/api/status":
+                if self.allowed(True):
+                    self.answer(app.status)
+            else:
+                self.send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if not self.allowed(True):
+                return
+            actions = {"/api/download": app.download,
+                       "/api/cancel": lambda d: app.downloads.cancel(),
+                       "/api/hide": lambda d: app.excludes.add(str(d["entry"])),
+                       "/api/unhide": lambda d: app.excludes.remove(str(d["entry"])),
+                       "/api/follow": app.follow,
+                       "/api/pick": app.pick,
+                       "/api/unfollow": lambda d: app.follows.remove(d["kind"], str(d["which"])),
+                       "/api/stop": lambda d: app.recorder.cancel(str(d["id"])),
+                       "/api/test": lambda d: app.recorder.start_test(),
+                       "/api/slot": lambda d: app.follows.set_slot(str(d["name"]), str(d["slot"]), bool(d["on"])),
+                       "/api/open": lambda d: app.open_folder()}
+            action = actions.get(self.path)
+            if not action:
+                return self.send(404, {"error": "not found"})
+            length = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(length) or b"{}")
+            self.answer(lambda: action(data) or {})
+
+        def answer(self, make):
+            try:
+                self.send(200, make())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as error:
+                self.send(502, {"error": explain(error)})
+
+    return Handler
+
+
+def running_status(port):
+    """What a downloader that already listens on this port says about itself, or None if it is something else."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    address = f"http://127.0.0.1:{port}"
+    try:
+        with opener.open(address + "/", timeout=5) as answer:
+            page = answer.read().decode("utf-8", "replace")
+        token = re.search(r'const TOKEN = "([^"]+)"', page)
+        if "<title>DRS downloader</title>" not in page or not token:
+            return None
+        with opener.open(urllib.request.Request(address + "/api/status", headers={"X-DRS-Token": token[1]}), timeout=5) as answer:
+            return json.load(answer)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
+def listener(port):
+    """Process number of the downloader that listens on this port (Mac and Linux), or None."""
+    def output(*command):
+        try:
+            return subprocess.run(command, capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    for pid in output(lsof, "-nP", "-t", f"-iTCP:{port}", "-sTCP:LISTEN").split():
+        if "drs_downloader.py" in output("ps", "-o", "command=", "-p", pid):
+            return int(pid)
+    return None
+
+
+def stop_old(port):
+    """Stop an older downloader on this port, so that a start after an update really runs the new version.
+
+    Returns "stopped", "same" if it is this very version, or "" if it stays.
+    """
+    status = running_status(port)
+    if status is None:
+        return ""
+    if status.get("build") == BUILD:
+        return "same"
+    pid = listener(port)
+    if not pid:
+        return ""
+    jobs = [j["state"] for j in status.get("jobs", {}).values()]
+    busy = sum(state in ("loading", "waiting", "recording") for state in jobs)
+    if busy:
+        print(f"An older version of the downloader is still running, with {busy} unfinished download(s) or recording(s).")
+        try:
+            answer = input("Stop it and start the new version? Unfinished downloads have to be picked again. [y/N] ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes", "j", "ja"):
+            return ""
+    print("Stopping the older version ...")
+    for sign, seconds in ((signal.SIGINT, 15), (signal.SIGTERM, 5)):
+        try:
+            os.kill(pid, sign)
+        except ProcessLookupError:
+            return "stopped"
+        until = time.time() + seconds
+        while time.time() < until:
+            if listener(port) != pid:
+                return "stopped"
+            time.sleep(0.3)
+    return ""
+
+
+def pull():
+    """Fetch a new version if this folder is a clone of the downloader branch. Returns a problem, or ""."""
+    def git(*command):
+        return subprocess.run(["git", "-C", str(HERE), *command], capture_output=True, text=True, timeout=120,
+                              stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if not (HERE / ".git").exists():
+        return ""
+    try:
+        if git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != BRANCH:
+            return ""                           # somebody works here; leave it alone
+        if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+            return "files in this folder were changed by hand, so new versions are not fetched"
+        result = git("pull", "--ff-only", "--quiet")
+        return (result.stderr.strip().splitlines() or ["git failed"])[-1] if result.returncode else ""
+    except (OSError, subprocess.SubprocessError) as error:
+        return explain(error)
+
+
+def new_version():
+    """Number of a changed and working version in this folder, or None."""
+    try:
+        found = build_number()
+        if found == BUILD:
+            return None
+        ok = subprocess.run([sys.executable, str(HERE / "drs_downloader.py"), "--check"], capture_output=True,
+                            text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None                             # for example while the files are being replaced
+    return found if ok.returncode == 0 and ok.stdout.strip() == found else None
+
+
+def watch_for_update(app, every=5):
+    """Restart by itself after an update, but never in the middle of a download or a recording."""
+    seen, told, pulled, problem = None, False, 0, ""
+    while not app.downloads.stopping:
+        time.sleep(every)
+        if time.time() - pulled > PULL_EVERY:
+            pulled, before = time.time(), problem
+            problem = pull()
+            if problem and problem != before:
+                print(f"update: {problem}")
+        found = new_version()
+        if found and found == seen:             # unchanged for one round, so the copying is over
+            if not app.busy():
+                print("A new version is in the folder. Restarting ...", flush=True)
+                app.recorder.keep_awake(False)
+                rest = [a for a in sys.argv[1:] if a != "--no-browser"]
+                os.execv(sys.executable, [sys.executable, str(HERE / "drs_downloader.py"), *rest, "--no-browser"])
+            if not told:
+                print("A new version is in the folder. It starts when the downloads and recordings are finished.")
+                told = True
+        seen = found
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Pick Ö1 shows in the browser and save them as MP3.")
+    parser.add_argument("--folder", type=Path, default=Path.home() / "Music" / "DRS-Test", help="where to save")
+    parser.add_argument("--port", type=int, default=8020)
+    parser.add_argument("--no-browser", action="store_true", help="do not open the page")
+    parser.add_argument("--check", action="store_true", help="only print the version number")
+    args = parser.parse_args()
+    if args.check:
+        print(BUILD)
+        return 0
+    address = f"http://127.0.0.1:{args.port}/"
+    # Take the port first, so a second start never touches the running one's files.
+    server, found = None, ""
+    for _ in range(2):
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", args.port), BaseHTTPRequestHandler)
+            break
+        except OSError:
+            found = found or stop_old(args.port)
+            if found != "stopped":
+                break
+    if found == "same":
+        print(f"This version is already running in another window: {address}")
+        if not args.no_browser:
+            webbrowser.open(address)
+        return 0
+    if not server:
+        print(f"NOT STARTED: port {args.port} is in use, so the downloader is probably still running in another window.\n"
+              f"To use that one, open {address}\n"
+              f"To restart it, for example after an update, press Ctrl+C in that window first, then start again here.\n"
+              f"If it is another program, choose another port, for example: --port {args.port + 1}")
+        return 1
+    app = App(args.folder.expanduser().resolve())
+    server.RequestHandlerClass = handler_for(app, args.port)
+    app.start()
+    if os.name == "posix":
+        threading.Thread(target=watch_for_update, args=(app,), daemon=True).start()
+    print(f"DRS downloader: {address}\nSaving to:      {app.library.root}\nFollowed shows download while this window is open. Stop with Ctrl+C.\n")
+    if not args.no_browser:
+        threading.Timer(0.5, webbrowser.open, [address]).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping ...")
+        app.downloads.stopping = True
+        deadline = time.time() + 10
+        while time.time() < deadline and any(j["state"] in ("loading", "recording") for j in app.downloads.view().values()):
+            time.sleep(0.2)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

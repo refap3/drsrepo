@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DRS downloader</title>
+<style>
+:root { color-scheme: light dark; --bg:#fbfaf8; --fg:#1d1c1a; --soft:#6b6760; --line:#e2ded7; --card:#fff; --accent:#a3261b; --on:#fff; --ok:#256b3a; }
+@media (prefers-color-scheme: dark) { :root { --bg:#191816; --fg:#eeebe5; --soft:#a49f95; --line:#37342f; --card:#22201d; --accent:#e8796c; --on:#1d1010; --ok:#7cc792; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.45 system-ui,sans-serif; padding-bottom:235px; }
+main, header, .bar > div { max-width:860px; margin:auto; padding:0 18px; }
+header { padding-top:22px; }
+h1 { font-size:22px; margin:0 0 14px; }
+button, input { font:inherit; color:inherit; }
+button { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:7px 12px; cursor:pointer; min-height:38px; }
+button:disabled { opacity:.45; cursor:default; }
+button.main { background:var(--accent); border-color:var(--accent); color:var(--on); font-weight:600; }
+button.link { border:0; background:none; color:var(--soft); text-align:left; text-decoration:underline; padding:4px 0; min-height:28px; font-size:14px; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+#views, #days { display:flex; gap:6px; flex-wrap:wrap; }
+#views { margin-bottom:12px; }
+#days.weeks { display:grid; grid-template-columns:repeat(7, minmax(0,1fr)); }
+#days.weeks button { padding:3px 2px; font-size:14px; min-height:34px; }
+#days.weeks span { text-align:center; font-size:13px; color:var(--soft); }
+#days button[aria-pressed=true], #views button[aria-pressed=true], .slots button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); font-weight:600; }
+.tools { display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin:14px 0; }
+.tools input[type=search] { flex:1 1 220px; min-width:0; padding:8px 12px; border:1px solid var(--line); border-radius:8px; background:var(--card); }
+.row { display:grid; grid-template-columns:24px 52px 1fr auto; gap:10px; padding:11px 0; border-top:1px solid var(--line); align-items:start; }
+.row label { cursor:pointer; min-width:0; overflow-wrap:anywhere; }
+.row.off label { cursor:default; }
+.row.off .name, .row.off .time { color:var(--soft); }
+.row input { width:18px; height:18px; margin:3px 0 0; accent-color:var(--accent); }
+.time { font-variant-numeric:tabular-nums; }
+.name { font-weight:600; }
+.text { color:var(--soft); font-size:14px; }
+.links { display:flex; flex-wrap:wrap; column-gap:16px; align-items:center; }
+button.follow { min-height:30px; padding:2px 10px; margin:4px 0; font-size:14px; text-align:left; border-color:var(--accent); color:var(--accent); }
+.item { display:flex; flex-wrap:wrap; gap:4px 16px; justify-content:space-between; padding:13px 0; border-top:1px solid var(--line); }
+.item > div { min-width:0; overflow-wrap:anywhere; }
+.slots { display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-size:14px; color:var(--soft); margin-top:6px; }
+.slots button { min-height:30px; padding:2px 10px; font-size:14px; text-decoration:line-through; }
+.slots button[aria-pressed=true] { text-decoration:none; }
+h2 { font-size:18px; margin:22px 0 10px; }
+.side { text-align:right; font-size:14px; color:var(--soft); max-width:210px; }
+.saved { color:var(--ok); } .failed { color:var(--accent); }
+.note { padding:14px 0; color:var(--soft); }
+#error { color:var(--accent); font-weight:600; }
+.bar { position:fixed; inset:auto 0 0; background:var(--card); border-top:1px solid var(--line); padding:12px 0; }
+.bar .line { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+.steps { display:flex; gap:6px; align-items:center; margin-bottom:10px; }
+.steps[hidden] { display:none; }
+.steps span { flex:1; text-align:center; font-weight:600; font-size:14px; }
+.steps button { white-space:nowrap; padding:5px 10px; min-height:34px; font-size:14px; }
+#progress { color:var(--soft); font-size:14px; margin-top:6px; overflow-wrap:anywhere; }
+@media (max-width:560px) { #days.weeks { gap:4px; } #days.weeks button { font-size:12px; } .steps { flex-wrap:wrap; } .steps button { flex:1; padding:5px 4px; } .steps span { order:-1; flex:1 0 100%; } .row { grid-template-columns:24px 46px 1fr; } .side { grid-column:3; text-align:left; max-width:none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ö1 shows to download</h1>
+  <div id="views" role="group" aria-label="View"></div>
+  <div id="days" role="group" aria-label="Day"></div>
+  <div class="tools">
+    <input type="search" id="search" placeholder="Search past 30 days and next 4 weeks" aria-label="Search all days">
+    <label><input type="checkbox" id="hidden"> Show excluded</label>
+    <button id="reload">Reload list</button>
+  </div>
+  <div id="error" role="alert"></div>
+  <div id="ahead" class="text" role="status"></div>
+</header>
+<main id="list"><p class="note">Loading the programme from ORF …</p></main>
+<div class="bar"><div>
+  <div class="steps" id="steps" role="group" aria-label="Go to another day">
+    <button data-step="-7">‹ Week</button><button data-step="-1">‹ Day</button>
+    <button id="today">Today</button>
+    <span id="where"></span>
+    <button data-step="1">Day ›</button><button data-step="7">Week ›</button>
+  </div>
+  <div class="line">
+    <button class="main" id="get" disabled>Download selected</button>
+    <button id="none" disabled>Clear selection</button>
+    <button id="clone" disabled>Whole day to CLONE</button>
+    <button id="cancel" hidden>Cancel downloads</button>
+    <button id="folder">Open folder</button>
+  </div>
+  <div id="progress" role="status"></div>
+</div></div>
+<script>
+const TOKEN = "__TOKEN__", BUILD = "__BUILD__";
+const $ = id => document.getElementById(id);
+let data = null, status = {jobs:{}, saved:{}, free:0}, day = null, view = "past", asking = false;
+const picked = new Set();
+try {
+  const kept = JSON.parse(sessionStorage.getItem("keep")); sessionStorage.removeItem("keep");
+  if (kept) { kept.picked.forEach(id => picked.add(id)); view = kept.view; day = kept.day; }
+} catch { /* nothing kept */ }
+
+async function api(path, body) {
+  let r;
+  try {
+    r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-DRS-Token": TOKEN}, body: body && JSON.stringify(body)});
+  } catch { throw new Error("The downloader is not running. Start it again, then reload this page."); }
+  if (r.status === 403) return renew();
+  const answer = await r.json();
+  if (!r.ok) throw new Error(answer.error);
+  return answer;
+}
+// The program was restarted, for example after an update: load the page again and keep the ticks and the day.
+function renew() {
+  const last = +sessionStorage.getItem("renewed") || 0;
+  if (Date.now() - last < 10000) throw new Error("The downloader was restarted. Reload this page.");
+  sessionStorage.setItem("renewed", Date.now());
+  sessionStorage.setItem("keep", JSON.stringify({picked: [...picked], view, day}));
+  location.reload();
+  return new Promise(() => {});
+}
+async function attempt(work) {
+  try { await work(); $("error").textContent = ""; } catch (e) { $("error").textContent = e.message; }
+}
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; }
+const dateOf = d => new Date(+d.slice(0,4), d.slice(4,6)-1, +d.slice(6));
+function dayName(d, long) {
+  const date = dateOf(d);
+  return date.toLocaleDateString("en-GB", {weekday: long ? "long" : "short", day:"numeric", month: long ? "long" : "short"});
+}
+const minutes = s => { const m = Math.round(s/60); return m < 60 ? m + " min" : Math.floor(m/60) + " h " + (m%60 ? m%60 + " min" : ""); };
+const size = s => { const mb = s/60*data.mbPerMinute; return mb < 1000 ? Math.round(mb) + " MB" : (mb/1000).toFixed(1) + " GB"; };
+const left = j => j.left == null ? "" : j.left < 60 ? ", under 1 min left" : ", about " + Math.round(j.left/60) + " min left";
+const every = () => data.days.flatMap(d => d.shows);
+
+function visible() {
+  const words = $("search").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const days = words.length ? data.days : data.days.filter(d => d.day === day);
+  return days.map(d => ({day: d.day, shows: d.shows.filter(s =>
+    ($("hidden").checked || !s.hiddenBy) && words.every(w => (s.name + " " + s.text).toLowerCase().includes(w)))}))
+    .filter(d => d.shows.length);
+}
+const missing = key => { const s = status.recorded && status.recorded[key]; return s >= 30 ? Math.max(1, Math.round(s/60)) : 0; };
+const speed = key => { const s = (status.speed || {})[key]; return s ? `, ${s[0].toFixed(2)}×` + (s[1] > 1 ? ` (attempt ${s[1]})` : "") : ""; };   // TEMPORARY speed factor
+const savedText = key => key in (status.recorded || {}) ? "Recorded live" + (missing(key) ? `, about ${missing(key)} min missing` : "") : "Saved" + speed(key);
+function liveText(id, over) {       // [text, is it a problem]
+  const key = "years:" + id, job = status.jobs[key];
+  if (status.saved[key]) return [savedText(key), !!missing(key)];
+  if (job && job.state === "recording") return ["Recording live now", false];
+  if (job && job.state === "failed") return ["Not recorded: " + job.error, true];
+  if (job && job.state === "cancelled") return ["Recording stopped", false];
+  return over ? ["Not recorded: the downloader was not running or the computer was asleep, and ORF offers no download", true]
+    : ["Will be recorded live, because ORF plans no download. Keep the computer on and the downloader open", false];
+}
+function side(s) {
+  const box = el("div", "side");
+  for (const [area, label] of [["years", ""], ["clone", "CLONE: "]]) {
+    const key = area + ":" + s.id, job = status.jobs[key];
+    if (status.saved[key]) box.append(el("div", missing(key) ? "failed" : "saved", label + savedText(key)));
+    else if (job && job.state === "recording") box.append(el("div", "saved", "Recording live, " + Math.round(job.done*100) + " %"));
+    else if (job && job.state === "loading") box.append(el("div", "", label + Math.round(job.done*100) + " %" + left(job)));
+    else if (job && job.state === "waiting") box.append(el("div", "", label + "Waiting"));
+    else if (job && job.state === "failed") box.append(el("div", "failed", label + "Failed: " + job.error));
+  }
+  const auto = s.follow.auto;
+  const known = status.jobs["years:" + s.id] || status.saved["years:" + s.id];
+  if (s.state === "later" && !s.offered) { if (!known) box.append(el("div", auto ? "saved" : "failed", auto ? "Will record live" : "Live only, ORF plans no download")); }
+  else if (s.state === "later") box.append(el("div", auto ? "saved" : "", auto ? "Will download" : "Not aired yet"));
+  if (s.state === "missing" && !known) box.append(el("div", "", "Not offered by ORF"));
+  if (s.state === "ready" && s.until && !status.saved["years:" + s.id] && new Date(s.until) - Date.now() < 3*864e5)
+    box.append(el("div", "", "ORF deletes it " + new Date(s.until).toLocaleString("en-GB", {weekday:"short", day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"})));
+  box.append(el("div", "", minutes(s.seconds)));
+  return box;
+}
+function setBox(box, s) {     // a show that has not aired is followed at once, the others wait for the button
+  const job = status.jobs["years:" + s.id], later = s.state === "later";
+  box.checked = later ? s.follow.auto : picked.has(s.id);
+  box.disabled = s.state === "missing" || !!status.saved["years:" + s.id] || (later && !!job && job.state === "recording");
+}
+function row(s) {
+  const r = el("div", "row" + (s.state === "missing" ? " off" : ""));
+  const box = el("input"); box.type = "checkbox"; box.id = "s" + s.id;
+  setBox(box, s);
+  box.onchange = () => {
+    if (s.state === "later") return attempt(async () => { try { await api("/api/pick", {id:s.id, on:box.checked}); } finally { await load(false); } });
+    box.checked ? picked.add(s.id) : picked.delete(s.id); bar();
+  };
+  const label = el("label"); label.htmlFor = box.id;
+  label.append(el("div", "name", s.name)); if (s.text) label.append(el("div", "text", s.text));
+  const middle = el("div"); middle.append(label);
+  const entry = s.hiddenBy || s.series || s.title;
+  const b = el("button", "link", s.hiddenBy ? `Stop excluding “${entry}”` : `Always exclude “${entry}”`);
+  b.onclick = () => attempt(async () => {
+    await api(s.hiddenBy ? "/api/unhide" : "/api/hide", {entry});
+    if (!s.hiddenBy) picked.delete(s.id);
+    await load(false);
+  });
+  const links = el("div", "links");
+  const act = (text, path, body, cls) => { const k = el("button", cls || "link", text);
+    k.onclick = () => attempt(async () => { await api(path, body); await load(false); }); links.append(k); };
+  if (s.follow.series) act(`Stop following series “${s.follow.series}”`, "/api/unfollow", {kind:"series", which:s.follow.series});
+  else act(`Follow series “${s.label}”`, "/api/follow", {kind:"series", id:s.id}, "follow");
+  if (!s.follow.series && !s.follow.episode) links.append(b);
+  middle.append(links);
+  const right = side(s); right.id = "side" + s.id;
+  r.append(box, el("div", "time", s.time), middle, right);
+  return r;
+}
+const searching = () => !!$("search").value.trim();
+const dayFull = (d, time) => dayName(d) + ", " + time;
+function stopper(id) {
+  const job = status.jobs["years:" + id];
+  if (!job || job.state !== "recording") return [];
+  const b = el("button", "link", "Stop and delete this recording");
+  b.onclick = () => attempt(async () => { await api("/api/stop", {id}); await poll(); });
+  return [b];
+}
+function followed() {
+  const list = $("list"), f = data.follows; list.replaceChildren();
+  const drop = (kind, which) => { const b = el("button", "link", "Stop following");
+    b.onclick = () => attempt(async () => { await api("/api/unfollow", {kind, which}); await load(false); }); return b; };
+  const tester = el("div", "item"), run = el("button", "link", "Test live recording for 1 minute"), t = status.test || {};
+  run.disabled = t.state === "running"; run.onclick = () => attempt(async () => { await api("/api/test", {}); await poll(); });
+  tester.append(run, el("div", t.state === "failed" ? "failed" : "text", t.text));
+  if (!f.series.length && !f.episodes.length)
+    return list.append(tester, el("p", "note", "Nothing followed yet. Tick a show in “Next 4 weeks”, or use “Follow series”. The shows then download by themselves after they air, as long as the downloader is running."));
+  if (f.series.length) list.append(el("h2", "", "Series"));
+  for (const s of f.series) {
+    const item = el("div", "item"), left = el("div");
+    left.append(el("div", "name", s.name), el("div", "text", s.next ? `Next: ${dayFull(s.next.day, s.next.time)}, ${s.next.name}` : "Nothing in the programme for the next 4 weeks"));
+    for (const l of s.live) { const [text, bad] = liveText(l.id, l.over);
+      left.append(el("div", bad ? "failed" : "text", `${dayFull(l.day, l.time)}, ${l.name}. ${text}.`), ...stopper(l.id)); }
+    if (s.slots.length > 1) {
+      const slots = el("div", "slots", "Download the ones at:");
+      for (const t of s.slots) { const b = el("button", "", t.time); b.setAttribute("aria-pressed", t.on);
+        b.onclick = () => attempt(async () => { await api("/api/slot", {name:s.name, slot:t.time, on:!t.on}); await load(false); }); slots.append(b); }
+      left.append(slots);
+    }
+    item.append(left, drop("series", s.name)); list.append(item);
+  }
+  if (f.episodes.length) list.append(el("h2", "", "Single episodes"));
+  for (const e of f.episodes) {
+    const item = el("div", "item"), left = el("div"), key = "years:" + e.job, job = status.jobs[key];
+    const state = e.live ? "" : status.saved[key] ? savedText(key) : job && job.state === "failed" ? "Failed: " + job.error + ". It will be tried again."
+      : job && job.state === "loading" ? "Downloading" : e.note ? "" : e.over ? "Aired, downloads shortly after it ends" : "Will download after it airs";
+    left.append(el("div", "name", e.name), el("div", "text", [dayFull(e.day, e.time), state, e.bad ? "" : e.note].filter(Boolean).join(". ")));
+    if (e.bad) left.append(el("div", "failed", e.note));
+    if (e.live) { const [text, bad] = liveText(e.job, e.over); left.append(el("div", bad ? "failed" : "saved", text + "."), ...stopper(e.job)); }
+    item.append(left, drop("episode", e.id)); list.append(item);
+  }
+  list.append(tester);
+}
+// Next and previous run through the past days and the coming weeks as one row of days.
+function target(by) {
+  const at = data.days.findIndex(d => d.day === day), to = Math.max(0, Math.min(data.days.length - 1, at + by));
+  return at < 0 || to === at ? null : data.days[to];
+}
+function steps() {
+  $("steps").hidden = view === "follow" || searching() || !day;
+  if (!day) return;
+  $("where").textContent = day === data.today ? "Today" : dayName(day);
+  for (const b of $("steps").querySelectorAll("[data-step]")) b.disabled = !target(+b.dataset.step);
+  $("today").disabled = day === data.today;
+}
+function go(d) {
+  if (!d) return;
+  day = d.day; view = d.ahead ? "ahead" : "past"; asking = false; draw(); scrollTo(0, 0);
+}
+for (const b of $("steps").querySelectorAll("[data-step]")) b.onclick = () => go(target(+b.dataset.step));
+$("today").onclick = () => go(data.days.find(d => d.day === data.today));
+function draw() {
+  const f = data.follows, count = f.series.length + f.episodes.length;
+  const bad = f.series.reduce((n, s) => n + s.live.filter(l => liveText(l.id, l.over)[1]).length, 0)
+    + f.episodes.filter(e => e.bad || (e.live && liveText(e.job, e.over)[1])).length;
+  $("views").replaceChildren(...[["past", "Past 30 days"], ["ahead", "Next 4 weeks"], ["follow", "Following" + (count ? ` (${count})` : "") + (bad ? `, ${bad} with a problem` : "")]].map(([v, text]) => {
+    const b = el("button", "", text); b.setAttribute("aria-pressed", v === view && !searching());
+    b.onclick = () => { view = v; $("search").value = ""; asking = false; pickDay(); draw(); };
+    return b;
+  }));
+  const shown = view === "follow" && !searching() ? [] : daysOf(view);
+  $("days").className = shown.length ? "weeks" : "";
+  const heads = shown.length ? ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map(n => { const h = el("span", "", n); h.setAttribute("aria-hidden", "true"); return h; }) : [];
+  $("days").replaceChildren(...heads, ...shown.map(d => {
+    const b = el("button", "", d.day === data.today ? "Today" : dateOf(d.day).toLocaleDateString("en-GB", {day:"numeric", month:"short"}));
+    b.setAttribute("aria-label", dayName(d.day, true)); b.setAttribute("aria-pressed", d.day === day && !searching());
+    b.style.gridColumn = (dateOf(d.day).getDay() + 6) % 7 + 1;     // weeks start on Monday
+    b.onclick = () => { day = d.day; $("search").value = ""; asking = false; draw(); };
+    return b;
+  }));
+  bar(); steps();
+  if (view === "follow" && !searching()) return followed();
+  const list = $("list"), days = visible(); list.replaceChildren();
+  if (days.some(d => d.shows.some(s => s.state === "later")))
+    list.append(el("p", "note", "Tick a show that hasn’t aired yet and it is saved by itself after it airs. “Follow series” does that for every new episode."));
+  let room = 300;                       // a short search word can match thousands of shows
+  for (const d of days) {
+    if (room <= 0) { list.prepend(el("p", "note", "Only the first matches are shown. Type more to narrow the search.")); break; }
+    room -= d.shows.length;
+    if (searching()) list.append(el("h2", "", dayName(d.day, true)));
+    list.append(...d.shows.map(row));
+  }
+  const hidden = searching() || $("hidden").checked ? [] : data.days.filter(d => d.day === day).flatMap(d => d.shows).filter(s => s.hiddenBy);
+  if (hidden.length) {
+    const box = el("div", "item"), b = el("button", "link", hidden.length === 1 ? "Show it" : "Show them");
+    b.onclick = () => { $("hidden").checked = true; draw(); };
+    box.append(el("div", "text", `${hidden.length} ${hidden.length === 1 ? "show" : "shows"} hidden by your exclude list: ${[...new Set(hidden.map(s => s.hiddenBy))].join(", ")}`), b);
+    list.append(box);
+  }
+  if (!days.length) list.append(el("p", "note", view === "ahead" && !shown.length ? "The coming weeks are still loading." : "No shows here. “Show excluded” may bring some back."));
+}
+const daysOf = v => v === "ahead" ? data.days.filter(d => d.ahead) : data.days.filter(d => !d.ahead);
+function pickDay() { const days = daysOf(view); if (!days.some(d => d.day === day)) day = firstDay(days); }
+const firstDay = days => view === "past" && days.some(d => d.day === data.today) ? data.today : days[0] && days[0].day;
+function cloneShows() { return (data.days.find(d => d.day === day) || {shows:[]}).shows.filter(s => s.state === "ready" && !status.saved["clone:" + s.id]); }
+function bar() {
+  const chosen = every().filter(s => picked.has(s.id)), total = chosen.reduce((a, s) => a + s.seconds, 0);
+  $("get").disabled = $("none").disabled = !chosen.length;
+  $("get").hidden = $("none").hidden = view !== "past" && !searching() && !chosen.length;   // future shows need no button
+  $("get").textContent = chosen.length ? `Download ${chosen.length} selected (${minutes(total).trim()}, about ${size(total)})` : "Download selected";
+  const all = cloneShows(), sum = all.reduce((a, s) => a + s.seconds, 0);
+  $("clone").hidden = view !== "past";
+  $("clone").disabled = !all.length || !!$("search").value.trim();
+  $("clone").textContent = asking ? `Yes, save ${all.length} shows, about ${size(sum)}` : "Whole day to CLONE";
+  const jobs = Object.values(status.jobs), n = st => jobs.filter(j => j.state === st).length;
+  $("cancel").hidden = !(n("loading") + n("waiting"));
+  const parts = [["recording","recording"],["loading","downloading"],["waiting","waiting"],["saved","done"],["failed","failed"],["cancelled","cancelled"]].filter(([s]) => n(s)).map(([s,t]) => n(s) + " " + t);
+  $("progress").textContent = (parts.length ? parts.join(", ") + ". " : "") + `Saving to ${data.folder} (${(status.free/1e9).toFixed(0)} GB free)`;
+}
+function checkBuild() {      // an older program sends no build number and leaves the placeholder in the page
+  if (status.build === BUILD) return;
+  if (status.build) return renew();
+  data = null; $("list").replaceChildren();
+  throw new Error("An older downloader is still running, and this page belongs to a newer one. Press Ctrl+C in its Terminal window, open “Start DRS Downloader.command” again, then reload this page.");
+}
+async function load(force) {
+  data = await api("/api/shows" + (force ? "?force" : ""));
+  pickDay();
+  const known = new Set(every().map(s => s.id)); for (const id of picked) if (!known.has(id)) picked.delete(id);
+  draw();
+}
+async function poll() {
+  const old = JSON.stringify([status.jobs, status.saved, status.test]);
+  const version = status.version;
+  status = await api("/api/status"); await checkBuild();
+  $("ahead").textContent = status.busy ? "Loading the coming weeks from ORF …" : status.problem ? "Part of the programme could not be loaded: " + status.problem + ". It will be tried again." : "";
+  if (data && version !== status.version) return load(false);
+  if (!data || old === JSON.stringify([status.jobs, status.saved, status.test])) return;
+  if (view === "follow" && !searching()) draw();
+  for (const s of every()) {               // update in place, so the page does not jump
+    const right = $("side" + s.id), box = $("s" + s.id);
+    if (status.saved["years:" + s.id]) picked.delete(s.id);
+    if (!right) continue;
+    const fresh = side(s); fresh.id = right.id; right.replaceWith(fresh);
+    setBox(box, s);
+  }
+  bar();
+}
+const start = body => attempt(async () => { await api("/api/download", body); await poll(); });
+$("get").onclick = () => { const ids = [...picked]; picked.clear(); draw(); start({ids, area:"years"}); };
+$("none").onclick = () => { picked.clear(); draw(); };
+$("clone").onclick = () => { if (!asking) { asking = true; bar(); return; } asking = false; const ids = cloneShows().map(s => s.id); bar(); start({ids, area:"clone"}); };
+$("clone").onblur = () => { asking = false; if (data) bar(); };
+$("cancel").onclick = () => attempt(async () => { await api("/api/cancel", {}); await poll(); });
+$("folder").onclick = () => attempt(() => api("/api/open", {}));
+$("reload").onclick = () => attempt(() => load(true));
+$("search").oninput = $("hidden").onchange = () => { if (data) draw(); };
+attempt(async () => { status = await api("/api/status"); await checkBuild(); await load(false); });
+(async () => { let down = false; while (true) { await new Promise(r => setTimeout(r, 1000));
+  try { await poll(); if (down) { down = false; $("error").textContent = ""; } } catch (e) { down = true; $("error").textContent = e.message; } } })();
+</script>
+</body>
+</html>
