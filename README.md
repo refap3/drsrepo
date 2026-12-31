@@ -32,6 +32,12 @@ The page has no login of its own, so keep the list short, and put a login such a
 The setting is kept in `drs-network.json` in the target folder and can only be changed on that computer.
 If a computer is refused, "Settings" shows its address and offers to allow it.
 
+## Playing
+
+"Saved" lists everything the program has saved, with "Play" and "Download to this device". This also works on a phone, once "Network access" lets it in.
+With Tailscale, allow the phone's own Tailscale address, or `100.64.0.0/10` for all your Tailscale devices, and open `http://` + the computer's Tailscale address + `:8020`.
+Only MP3 files that the program saved in the target folder are sent out.
+
 ## Files
 
 | Button | Saved as |

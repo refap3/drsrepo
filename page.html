@@ -35,6 +35,14 @@ button.link { border:0; background:none; color:var(--soft); text-align:left; tex
 .name { font-weight:600; }
 .text { color:var(--soft); font-size:14px; }
 .links { display:flex; flex-wrap:wrap; column-gap:16px; align-items:center; }
+a.link { color:var(--soft); font-size:14px; padding:4px 0; }
+.links.play { column-gap:18px; }
+.links.play button { color:var(--accent); }
+#player { margin-bottom:10px; }
+#player[hidden] { display:none; }
+#player .line { justify-content:space-between; flex-wrap:nowrap; }
+#playing { font-weight:600; font-size:14px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#player audio { width:100%; height:44px; display:block; }
 button.follow { min-height:30px; padding:2px 10px; margin:4px 0; font-size:14px; text-align:left; border-color:var(--accent); color:var(--accent); }
 .item { display:flex; flex-wrap:wrap; gap:4px 16px; justify-content:space-between; padding:13px 0; border-top:1px solid var(--line); }
 .item > div { min-width:0; overflow-wrap:anywhere; }
@@ -74,6 +82,10 @@ h2 { font-size:18px; margin:22px 0 10px; }
 </header>
 <main id="list"><p class="note">Loading the programme from ORF …</p></main>
 <div class="bar"><div>
+  <div id="player" hidden>
+    <div class="line"><span id="playing"></span><button class="link" id="shut">Close</button></div>
+    <audio id="audio" controls preload="metadata"></audio>
+  </div>
   <div class="steps" id="steps" role="group" aria-label="Go to another day">
     <button data-step="-7">‹ Week</button><button data-step="-1">‹ Day</button>
     <button id="today">Today</button>
@@ -90,6 +102,7 @@ h2 { font-size:18px; margin:22px 0 10px; }
   <div id="progress" role="status"></div>
 </div></div>
 <script>
+const PLAIN = ["live", "saved", "follow", "settings"];      // views without a calendar
 const LOCAL = "__LOCAL__" === "yes", TOKEN = "__TOKEN__", BUILD = "__BUILD__";
 const $ = id => document.getElementById(id);
 let data = null, status = {jobs:{}, saved:{}, free:0}, day = null, view = "past", asking = false;
@@ -111,6 +124,7 @@ async function api(path, body) {
 }
 // The program was restarted, for example after an update: load the page again and keep the ticks and the day.
 function renew() {
+  if (!$("player").hidden && !$("audio").paused) return new Promise(r => setTimeout(r, 5000)).then(renew);   // not while something plays
   const last = +sessionStorage.getItem("renewed") || 0;
   if (Date.now() - last < 10000) throw new Error("The downloader was restarted. Reload this page.");
   sessionStorage.setItem("renewed", Date.now());
@@ -144,6 +158,37 @@ function visible() {
 const missing = key => { const s = status.recorded && status.recorded[key]; return s >= 30 ? Math.max(1, Math.round(s/60)) : 0; };
 const speed = key => { const s = (status.speed || {})[key]; return s ? `, ${s[0].toFixed(2)}×` + (s[1] > 1 ? ` (attempt ${s[1]})` : "") : ""; };   // TEMPORARY speed factor
 const savedText = key => key in (status.recorded || {}) ? "Recorded live" + (missing(key) ? `, about ${missing(key)} min missing` : "") : "Saved" + speed(key);
+const fileOf = (key, save) => "/file?" + new URLSearchParams(save ? {key, save: 1} : {key});
+function playLinks(key, name) {
+  const box = el("div", "links play"), b = el("button", "link", "Play"), a = el("a", "link", "Download to this device");
+  b.onclick = () => play(key, name); a.href = fileOf(key, true); a.download = "";
+  box.append(b, a); return box;
+}
+function play(key, name) {
+  const audio = $("audio"); $("player").hidden = false; $("playing").textContent = name;
+  audio.src = fileOf(key); audio.play().catch(() => {});      // a failure shows up in onerror
+  if ("mediaSession" in navigator) navigator.mediaSession.metadata = new MediaMetadata({title: name, artist: "Ö1"});
+  room();
+}
+const room = () => document.body.style.paddingBottom = $("player").hidden ? "" : "320px";
+$("shut").onclick = () => { const audio = $("audio"); audio.pause(); audio.removeAttribute("src"); audio.load(); $("player").hidden = true; room(); };
+$("audio").onerror = () => { if ($("audio").getAttribute("src")) $("playing").textContent = "This file can’t be played. It may have been deleted, or the downloader is not reachable."; };
+function savedPage() {
+  attempt(async () => {
+    const {saved} = await api("/api/saved"), list = $("list");
+    if (view !== "saved" || searching()) return;
+    list.replaceChildren(); let last = "";
+    if (!saved.length) list.append(el("p", "note", "Nothing saved yet."));
+    for (const s of saved) {
+      const at = s.aired.slice(0, 10).replaceAll("-", "");
+      if (at !== last) list.append(el("h2", "", dayName(last = at, true)));
+      const item = el("div", "item"), left = el("div"), kind = [s.area === "clone" && "CLONE", s.live && "Recorded live"].filter(Boolean);
+      left.append(el("div", "name", s.show), el("div", "text", [s.aired.slice(11, 16), minutes(s.seconds).trim(), Math.round(s.bytes/1e6) + " MB", ...kind].join(", ")),
+        playLinks(s.key, s.show + (s.area === "live" ? " (live)" : "")));
+      item.append(left); list.append(item);
+    }
+  });
+}
 function liveText(id, over) {       // [text, is it a problem]
   const key = "years:" + id, job = status.jobs[key];
   if (status.saved[key]) return [savedText(key), !!missing(key)];
@@ -157,7 +202,7 @@ function side(s) {
   const box = el("div", "side");
   for (const [area, label] of [["years", ""], ["clone", "CLONE: "], ["live", "Live test: "]]) {
     const key = area + ":" + s.id, job = status.jobs[key];
-    if (status.saved[key]) box.append(el("div", missing(key) ? "failed" : "saved", label + savedText(key)));
+    if (status.saved[key]) box.append(el("div", missing(key) ? "failed" : "saved", label + savedText(key)), playLinks(key, s.name + (area === "live" ? " (live)" : "")));
     else if (job && job.state === "recording") box.append(el("div", "saved", label + "Recording live, " + Math.round(job.done*100) + " %"));
     else if (job && job.state === "loading") box.append(el("div", "", label + Math.round(job.done*100) + " %" + left(job)));
     else if (job && job.state === "waiting") box.append(el("div", "", label + "Waiting"));
@@ -261,7 +306,7 @@ function tests(list, drop) {            // shows that are recorded live as well 
     const text = status.saved[key] ? savedText(key) + (t.live ? `, ${clock(t.live)} long` : "") : on ? "Recording live now" : job && job.state === "failed" ? "Failed: " + job.error
       : t.over ? "Not recorded: the downloader was not running or the computer was asleep" : "Will be recorded live and also downloaded";
     left.append(el("div", "name", t.name), el("div", "text", dayFull(t.day, t.time)), el("div", bad ? "failed" : "saved", text + "."));
-    if (status.saved[key]) left.append(el("div", "text", t.download ? `ORF’s download: ${clock(t.download)} long. The recording should be about 5 minutes longer, because it starts early and ends late.` : "The download to compare with is not there yet."));
+    if (status.saved[key]) left.append(el("div", "text", t.download ? `ORF’s download: ${clock(t.download)} long. The recording should be about 5 minutes longer, because it starts early and ends late.` : "The download to compare with is not there yet."), playLinks(key, t.name + " (live)"));
     left.append(...stopper(t.id, "live"));
     item.append(left, drop("test", t.id)); list.append(item);
   }
@@ -273,6 +318,7 @@ function followed() {
   const tester = el("div", "item"), run = el("button", "link", "Test live recording for 1 minute"), t = status.test || {};
   run.disabled = t.state === "running"; run.onclick = () => attempt(async () => { await api("/api/test", {}); await poll(); });
   tester.append(run, el("div", t.state === "failed" ? "failed" : "text", t.text));
+  if (t.state === "ok") tester.append(playLinks("test", "Test recording"));
   if (!f.series.length && !f.episodes.length)
     return tests(list, drop), list.append(tester, el("p", "note", "Nothing followed yet. Tick a show in “Next 4 weeks”, or use “Follow series”. The shows then download by themselves after they air, as long as the downloader is running."));
   if (f.series.length) list.append(el("h2", "", "Series"));
@@ -307,7 +353,7 @@ function target(by) {
   return at < 0 || to === at ? null : all[to];
 }
 function steps() {
-  $("steps").hidden = ["live", "follow", "settings"].includes(view) || searching() || !day;
+  $("steps").hidden = PLAIN.includes(view) || searching() || !day;
   if (!day) return;
   $("where").textContent = day === data.today ? "Today" : dayName(day);
   for (const b of $("steps").querySelectorAll("[data-step]")) b.disabled = !target(+b.dataset.step);
@@ -324,12 +370,12 @@ function draw() {
   const f = data.follows, count = f.series.length + f.episodes.length + f.tests.length;
   const bad = f.series.reduce((n, s) => n + s.live.filter(l => liveText(l.id, l.over)[1]).length, 0)
     + f.episodes.filter(e => e.bad || (e.live && liveText(e.job, e.over)[1])).length;
-  $("views").replaceChildren(...[["past", "Past 30 days"], ["ahead", "Next 4 weeks"], ["live", "Live only" + (live ? ` (${live})` : "")], ["follow", "Following" + (count ? ` (${count})` : "") + (bad ? `, ${bad} with a problem` : "")], ...(LOCAL ? [["settings", "Settings"]] : [])].map(([v, text]) => {
+  $("views").replaceChildren(...[["past", "Past 30 days"], ["ahead", "Next 4 weeks"], ["live", "Live only" + (live ? ` (${live})` : "")], ["saved", "Saved"], ["follow", "Following" + (count ? ` (${count})` : "") + (bad ? `, ${bad} with a problem` : "")], ...(LOCAL ? [["settings", "Settings"]] : [])].map(([v, text]) => {
     const b = el("button", "", text); b.setAttribute("aria-pressed", v === view && !searching());
     b.onclick = () => { view = v; $("search").value = ""; asking = false; pickDay(); draw(); };
     return b;
   }));
-  const shown = ["live", "follow", "settings"].includes(view) && !searching() ? [] : daysOf(view);
+  const shown = PLAIN.includes(view) && !searching() ? [] : daysOf(view);
   $("days").className = shown.length ? "weeks" : "";
   const heads = shown.length ? ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map(n => { const h = el("span", "", n); h.setAttribute("aria-hidden", "true"); return h; }) : [];
   $("days").replaceChildren(...heads, ...shown.map(d => {
@@ -340,6 +386,7 @@ function draw() {
     return b;
   }));
   bar(); steps();
+  if (view === "saved" && !searching()) return savedPage();
   if (view === "live" && !searching()) return livePage();
   if (view === "follow" && !searching()) return followed();
   if (view === "settings" && !searching()) return $("allow") ? null : settings();      // keep what is being typed
@@ -394,12 +441,13 @@ async function load(force) {
 }
 async function poll() {
   const old = JSON.stringify([status.jobs, status.saved, status.test]);
-  const version = status.version;
+  const version = status.version, was = status.saved;
   status = await api("/api/status"); await checkBuild();
   $("ahead").textContent = status.busy ? "Loading the coming weeks from ORF …" : status.problem ? "Part of the programme could not be loaded: " + status.problem + ". It will be tried again." : "";
   if (data && version !== status.version) return load(false);
   if (!data || old === JSON.stringify([status.jobs, status.saved, status.test])) return;
   if (view === "follow" && !searching()) draw();
+  if (view === "saved" && !searching() && JSON.stringify(was) !== JSON.stringify(status.saved)) draw();
   for (const s of every()) {               // update in place, so the page does not jump
     const right = $("side" + s.id), box = $("s" + s.id);
     if (status.saved["years:" + s.id]) picked.delete(s.id);

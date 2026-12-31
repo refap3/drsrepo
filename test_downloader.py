@@ -1,4 +1,5 @@
 """Tests against a small stand-in for ORF. Run: python3 -m unittest"""
+import http.client
 import io
 import json
 import re
@@ -559,6 +560,54 @@ class NetworkAccess(unittest.TestCase):
         self.assertRaises(ValueError, self.app.network.set, True, [" "])
         self.app.network.file.write_text('{"on": true, "allow": ["0.0.0.0/0"]}', encoding="utf-8")
         self.assertFalse(drs.Network(self.root).on)
+
+
+class Playing(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "target"
+        self.app = drs.App(self.root)
+        self.sound = bytes(range(256)) * 1000
+        (self.root / "2026").mkdir()
+        (self.root / "2026/30-Größe.mp3").write_bytes(self.sound)
+        (self.root.parent / "secret.mp3").write_bytes(b"secret")
+        (self.root / "link.mp3").symlink_to(self.root.parent / "secret.mp3")
+        more = {"show": "Größe", "aired": "2026-12-30T10:05:00+01:00", "file_seconds": 60, "bytes": 256000}
+        self.app.library.saved = {"years:1": {"file": "2026/30-Größe.mp3", **more}, "years:2": {"file": "../secret.mp3", **more},
+                                  "years:3": {"file": "drs-follows.json", **more}, "years:4": {"file": "link.mp3", **more},
+                                  "years:5": {"file": "gone.mp3", **more}}
+        (self.root / "drs-follows.json").write_text("{}")
+        self.server = drs.ThreadingHTTPServer(("127.0.0.1", 0), None)
+        self.port = self.server.server_address[1]
+        self.server.RequestHandlerClass = drs.handler_for(self.app, self.port)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def get(self, key, more="", **headers):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/file?key=" + key + more, headers=headers)
+        answer = connection.getresponse()
+        return answer.status, answer.read(), answer.headers
+
+    def test_whole_file_and_parts(self):
+        code, body, headers = self.get("years:1", "&save=1")
+        self.assertEqual((code, body, headers["Accept-Ranges"]), (200, self.sound, "bytes"))
+        self.assertEqual(headers["Content-Disposition"], "attachment; filename*=UTF-8''30-Gr%C3%B6%C3%9Fe.mp3")
+        for asked, first, last in (("bytes=0-", 0, 255999), ("bytes=1000-1999", 1000, 1999), ("bytes=-10", 255990, 255999),
+                                   ("bytes=255000-999999", 255000, 255999)):
+            code, body, headers = self.get("years:1", Range=asked)
+            self.assertEqual((code, body), (206, self.sound[first:last + 1]))
+            self.assertEqual(headers["Content-Range"], f"bytes {first}-{last}/256000")
+        self.assertEqual(self.get("years:1", Range="bytes=256000-")[0], 416)
+        self.assertEqual(self.app.sending, [])
+
+    def test_nothing_else_is_sent(self):
+        for key in ("years:2", "years:3", "years:4", "years:5", "years:9", "test", "", "../secret.mp3"):
+            self.assertEqual(self.get(key)[0], 404, key)
+        self.assertEqual(self.get("years:1", Host="evil.example")[0], 403)
 
 
 class Small(unittest.TestCase):

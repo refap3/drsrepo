@@ -58,11 +58,13 @@ RECORD_EVERY = 5          # seconds between looks for shows to record
 STALL = 20                # seconds without data before the live stream is opened again
 RECONNECT = 3             # seconds between attempts to open the live stream
 SHORTEST = 5              # seconds; a shorter recording counts as none
+PLAYER_WAIT = 300         # seconds that a paused player may leave a file waiting
 KEEP_AWAKE = 3600         # seconds before a recording from which the Mac may not go to sleep by itself
 HOME_NETWORKS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")    # only these may be allowed in
 BRANCH = "downloader"     # the branch new versions come from
 PULL_EVERY = 600          # seconds between looks for a new version
 ATTEMPTS = 3
+TEST_FILE = "recording-test.mp3"
 RETRY_WAIT = 5            # seconds, multiplied by the attempt number
 MISSING_OK = 5            # seconds a file may be shorter than ORF's stated length
 MB_PER_MINUTE = 1.44      # 192 kbit/s, for size estimates only
@@ -389,6 +391,21 @@ class Library:
             entry = self.saved.get(key)
         path = self.root / entry["file"] if entry else None
         return path if path and path.is_file() else None
+
+    def playable(self, key):
+        """The file that the page may send out for this key: only a saved MP3 inside the target folder."""
+        path = self.root / TEST_FILE if key == "test" else self.path_of(key)
+        if not path or path.suffix.lower() != ".mp3" or not path.is_file():
+            return None
+        return path if self.root.resolve() in path.resolve().parents else None
+
+    def listing(self):
+        """Everything that was saved and is still there, newest show first."""
+        with self.lock:
+            entries = list(self.saved.items())
+        shows = [{"key": key, "show": e["show"], "aired": e["aired"], "seconds": e["file_seconds"], "bytes": e["bytes"],
+                  "live": bool(e.get("recorded")), "area": key.split(":")[0]} for key, e in entries if self.playable(key)]
+        return {"saved": sorted(shows, key=lambda x: x["aired"], reverse=True)}
 
     def reserve(self, show, area):
         """A free file name; the caller must call release()."""
@@ -1042,7 +1059,7 @@ class Recorder:
             threading.Thread(target=self.run_test, args=(length,), daemon=True).start()
 
     def run_test(self, length):
-        path, spans = self.library.root / "recording-test.mp3", []
+        path, spans = self.library.root / TEST_FILE, []
         try:
             path.unlink(missing_ok=True)
             stop = time.time() + length
@@ -1133,6 +1150,7 @@ class App:
         self.page = (HERE / "page.html").read_text(encoding="utf-8").replace(
             "__TOKEN__", self.token).replace("__BUILD__", BUILD)
         self.programme = Programme()
+        self.sending = []               # files on their way to a player
         self.library = Library(root)
         # The list belongs to the user, so it lives with the downloads; exclude.txt is only what it starts with.
         excludes = root / "drs-excludes.txt"
@@ -1277,6 +1295,12 @@ def handler_for(app, port):
             elif url.path == "/api/shows":
                 if self.allowed(True):
                     self.answer(lambda: app.listing("force" in url.query))
+            elif url.path == "/file":           # no token: a player can't send one, and other websites can't read the answer
+                if self.allowed(False):
+                    self.send_file(dict(urllib.parse.parse_qsl(url.query)))
+            elif url.path == "/api/saved":
+                if self.allowed(True):
+                    self.answer(app.library.listing)
             elif url.path == "/api/status":
                 if self.allowed(True):
                     self.answer(app.status)
@@ -1285,6 +1309,53 @@ def handler_for(app, port):
                     self.answer(lambda: app.network.view(port))
             else:
                 self.send(404, {"error": "not found"})
+
+        def send_file(self, query):
+            """Send a saved show, or the part of it that a player asks for when somebody jumps ahead."""
+            path = app.library.playable(query.get("key", ""))
+            if not path:
+                return self.send(404, {"error": "This file is not there any more."})
+            size = path.stat().st_size
+            first, last, wanted = 0, size - 1, re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
+            if wanted and any(wanted.groups()):
+                if wanted[1]:
+                    first, last = int(wanted[1]), min(int(wanted[2] or last), last)
+                else:
+                    first = max(0, size - int(wanted[2]))
+                if first > last:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    return self.end_headers()
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(last - first + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            kind = "attachment" if "save" in query else "inline"
+            self.send_header("Content-Disposition", f"{kind}; filename*=UTF-8''{urllib.parse.quote(path.name, safe='')}")
+            self.end_headers()
+            self.connection.settimeout(PLAYER_WAIT)
+            app.sending.append(path)
+            try:
+                with path.open("rb") as file:
+                    file.seek(first)
+                    left = last - first + 1
+                    while left > 0:
+                        block = file.read(min(65536, left))
+                        if not block:
+                            break
+                        self.wfile.write(block)
+                        left -= len(block)
+            except OSError:                     # the player was closed, or has been paused for long
+                self.close_connection = True
+            finally:
+                app.sending.remove(path)
 
         def only_local(self):
             if not self.local():
@@ -1444,13 +1515,13 @@ def watch_for_update(app, every=5):
                 print(f"update: {problem}")
         found = new_version()
         if found and found == seen:             # unchanged for one round, so the copying is over
-            if not app.busy():
+            if not app.busy() and not app.sending:
                 print("A new version is in the folder. Restarting ...", flush=True)
                 app.recorder.keep_awake(False)
                 rest = [a for a in sys.argv[1:] if a != "--no-browser"]
                 os.execv(sys.executable, [sys.executable, str(HERE / "drs_downloader.py"), *rest, "--no-browser"])
             if not told:
-                print("A new version is in the folder. It starts when the downloads and recordings are finished.")
+                print("A new version is in the folder. It starts when downloads, recordings and playing are finished.")
                 told = True
         seen = found
 
