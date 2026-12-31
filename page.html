@@ -155,15 +155,16 @@ function liveText(id, over) {       // [text, is it a problem]
 }
 function side(s) {
   const box = el("div", "side");
-  for (const [area, label] of [["years", ""], ["clone", "CLONE: "]]) {
+  for (const [area, label] of [["years", ""], ["clone", "CLONE: "], ["live", "Live test: "]]) {
     const key = area + ":" + s.id, job = status.jobs[key];
     if (status.saved[key]) box.append(el("div", missing(key) ? "failed" : "saved", label + savedText(key)));
-    else if (job && job.state === "recording") box.append(el("div", "saved", "Recording live, " + Math.round(job.done*100) + " %"));
+    else if (job && job.state === "recording") box.append(el("div", "saved", label + "Recording live, " + Math.round(job.done*100) + " %"));
     else if (job && job.state === "loading") box.append(el("div", "", label + Math.round(job.done*100) + " %" + left(job)));
     else if (job && job.state === "waiting") box.append(el("div", "", label + "Waiting"));
     else if (job && job.state === "failed") box.append(el("div", "failed", label + "Failed: " + job.error));
   }
   const auto = s.follow.auto;
+  if (s.follow.test && s.state === "later" && !status.jobs["live:" + s.id]) box.append(el("div", "saved", "Live test planned"));
   const known = status.jobs["years:" + s.id] || status.saved["years:" + s.id];
   if (s.state === "later" && !s.offered) { if (!known) box.append(el("div", auto ? "saved" : "failed", auto ? "Will record live" : "Live only, ORF plans no download")); }
   else if (s.state === "later") box.append(el("div", auto ? "saved" : "", auto ? "Will download" : "Not aired yet"));
@@ -201,6 +202,8 @@ function row(s) {
     k.onclick = () => attempt(async () => { await api(path, body); await load(false); }); links.append(k); };
   if (s.follow.series) act(`Stop following series “${s.follow.series}”`, "/api/unfollow", {kind:"series", which:s.follow.series});
   else act(`Follow series “${s.label}”`, "/api/follow", {kind:"series", id:s.id}, "follow");
+  if (s.follow.test) act("Remove live test", "/api/unfollow", {kind:"test", which:s.id});
+  else if (s.state === "later" && s.offered) act("Test live recording", "/api/follow", {kind:"test", id:s.id});
   if (!s.follow.series && !s.follow.episode) links.append(b);
   middle.append(links);
   const right = side(s); right.id = "side" + s.id;
@@ -241,22 +244,37 @@ function settings() {
     list.replaceChildren(box);
   });
 }
-function stopper(id) {
-  const job = status.jobs["years:" + id];
+function stopper(id, area = "years") {
+  const job = status.jobs[area + ":" + id];
   if (!job || job.state !== "recording") return [];
   const b = el("button", "link", "Stop and delete this recording");
-  b.onclick = () => attempt(async () => { await api("/api/stop", {id}); await poll(); });
+  b.onclick = () => attempt(async () => { await api("/api/stop", {id, area}); await poll(); });
   return [b];
+}
+const clock = s => Math.floor(Math.round(s)/60) + ":" + String(Math.round(s)%60).padStart(2, "0");
+function tests(list, drop) {            // shows that are recorded live as well as downloaded
+  const all = data.follows.tests; if (!all.length) return;
+  list.append(el("h2", "", "Live recording tests"));
+  for (const t of all) {
+    const item = el("div", "item"), left = el("div"), key = "live:" + t.id, job = status.jobs[key], on = job && job.state === "recording";
+    const bad = missing(key) || (job && job.state === "failed") || (t.over && !status.saved[key] && !on);
+    const text = status.saved[key] ? savedText(key) + (t.live ? `, ${clock(t.live)} long` : "") : on ? "Recording live now" : job && job.state === "failed" ? "Failed: " + job.error
+      : t.over ? "Not recorded: the downloader was not running or the computer was asleep" : "Will be recorded live and also downloaded";
+    left.append(el("div", "name", t.name), el("div", "text", dayFull(t.day, t.time)), el("div", bad ? "failed" : "saved", text + "."));
+    if (status.saved[key]) left.append(el("div", "text", t.download ? `ORF’s download: ${clock(t.download)} long. The recording should be about 5 minutes longer, because it starts early and ends late.` : "The download to compare with is not there yet."));
+    left.append(...stopper(t.id, "live"));
+    item.append(left, drop("test", t.id)); list.append(item);
+  }
 }
 function followed() {
   const list = $("list"), f = data.follows; list.replaceChildren();
-  const drop = (kind, which) => { const b = el("button", "link", "Stop following");
+  const drop = (kind, which) => { const b = el("button", "link", kind === "test" ? "Remove" : "Stop following");
     b.onclick = () => attempt(async () => { await api("/api/unfollow", {kind, which}); await load(false); }); return b; };
   const tester = el("div", "item"), run = el("button", "link", "Test live recording for 1 minute"), t = status.test || {};
   run.disabled = t.state === "running"; run.onclick = () => attempt(async () => { await api("/api/test", {}); await poll(); });
   tester.append(run, el("div", t.state === "failed" ? "failed" : "text", t.text));
   if (!f.series.length && !f.episodes.length)
-    return list.append(tester, el("p", "note", "Nothing followed yet. Tick a show in “Next 4 weeks”, or use “Follow series”. The shows then download by themselves after they air, as long as the downloader is running."));
+    return tests(list, drop), list.append(tester, el("p", "note", "Nothing followed yet. Tick a show in “Next 4 weeks”, or use “Follow series”. The shows then download by themselves after they air, as long as the downloader is running."));
   if (f.series.length) list.append(el("h2", "", "Series"));
   for (const s of f.series) {
     const item = el("div", "item"), left = el("div");
@@ -281,7 +299,7 @@ function followed() {
     if (e.live) { const [text, bad] = liveText(e.job, e.over); left.append(el("div", bad ? "failed" : "saved", text + "."), ...stopper(e.job)); }
     item.append(left, drop("episode", e.id)); list.append(item);
   }
-  list.append(tester);
+  tests(list, drop); list.append(tester);
 }
 // Next and previous run through the past days and the coming weeks as one row of days.
 function target(by) {
@@ -303,7 +321,7 @@ for (const b of $("steps").querySelectorAll("[data-step]")) b.onclick = () => go
 $("today").onclick = () => go(data.days.find(d => d.day === data.today));
 function draw() {
   const live = liveOnly().reduce((n, d) => n + d.shows.length, 0);
-  const f = data.follows, count = f.series.length + f.episodes.length;
+  const f = data.follows, count = f.series.length + f.episodes.length + f.tests.length;
   const bad = f.series.reduce((n, s) => n + s.live.filter(l => liveText(l.id, l.over)[1]).length, 0)
     + f.episodes.filter(e => e.bad || (e.live && liveText(e.job, e.over)[1])).length;
   $("views").replaceChildren(...[["past", "Past 30 days"], ["ahead", "Next 4 weeks"], ["live", "Live only" + (live ? ` (${live})` : "")], ["follow", "Following" + (count ? ` (${count})` : "") + (bad ? `, ${bad} with a problem` : "")], ...(LOCAL ? [["settings", "Settings"]] : [])].map(([v, text]) => {

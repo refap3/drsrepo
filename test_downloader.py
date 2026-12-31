@@ -426,9 +426,32 @@ class Recording(Following):
         self.assertEqual(len(self.files()), 1)
         self.assertEqual(self.f.open, {})
 
+    def test_live_test_next_to_the_download(self):
+        start = datetime.now(timezone.utc) + timedelta(seconds=2)
+        FakeOrf.shows = [show(1, start, 3, title="Moment", state="S")]
+        self.app.programme.load(True)
+        self.app.follow({"kind": "test", "id": 1})
+        self.assertEqual([len(self.f.tests), len(self.f.episodes)], [1, 1])
+        old, drs.SETTLE = drs.SETTLE, 0
+        self.addCleanup(setattr, drs, "SETTLE", old)
+        until = time.time() + 14
+        while time.time() < until and len(self.app.library.saved) < 2:
+            self.app.recorder.check()
+            if time.time() > start.timestamp() + 4:
+                self.app.programme.loaded = 0
+                FakeOrf.shows[0]["state"] = "C"
+                self.f.check()
+            time.sleep(0.1)
+        self.wait()
+        self.assertEqual(set(self.app.library.saved), {"live:1", "years:1"})
+        self.assertEqual(sorted(f[11:] for f in self.files()), ["Moment (live).mp3", "Moment.mp3"])
+        view = self.f.view()["tests"][0]
+        self.assertAlmostEqual(view["live"], 5, delta=0.8)
+        self.assertAlmostEqual(view["download"], 60, delta=0.1)
+
     def test_stream_breaks_off_and_is_reopened(self):
         FakeOrf.drops = 2
-        self.live_show(0.5, 4)
+        self.live_show(1.5, 4)
         saved = self.record()
         self.assertLessEqual(saved["missing_seconds"], 1)
         self.assertGreater(saved["file_seconds"], 4)
@@ -439,8 +462,8 @@ class Recording(Following):
 
     def test_no_stream_fails_and_leaves_nothing(self):
         FakeOrf.on_air = False
-        self.live_show(0, 1)
-        self.record(seconds=3.5)
+        self.live_show(0, 3)
+        self.record(seconds=5.5)
         self.assertIn("nothing could be recorded: ORF answered with error 503", self.app.downloads.view()["years:1"]["error"])
         self.assertEqual(self.files(), [])
 

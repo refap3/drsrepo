@@ -70,6 +70,8 @@ ORF does not offer every show for download. Those are marked "Live only", and th
 - Recording runs from 2 minutes before the planned start to 3 minutes after the end, so expect a little of the neighbouring shows.
 - If the stream breaks off, it is opened again. If the program is restarted during the show, the recording goes on.
   What is missing is shown next to the show.
+- "Test live recording" under any coming show records it live and downloads it too, so you can compare the two.
+  The recording is saved next to the download, with "(live)" in its name.
 - "Test live recording for 1 minute" under "Following" writes `recording-test.mp3`.
 - Whether a show is live only comes from ORF. If ORF withdraws a download only after the show has aired, it cannot be recorded any more.
 

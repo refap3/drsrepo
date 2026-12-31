@@ -394,7 +394,7 @@ class Library:
         """A free file name; the caller must call release()."""
         aired = vienna(show.planned)
         folder = self.root / ("CLONE" if area == "clone" else "") / aired.strftime("%Y") / aired.strftime("%m")
-        title = file_title(show.name)
+        title = file_title(show.name) + (" (live)" if area == "live" else "")
         timed = aired.strftime("%d-%H%M-") + title
         names = [timed] if area == "clone" else [aired.strftime("%d-") + title, timed]
         names += [f"{timed} ({n})" for n in range(2, 100)]
@@ -580,14 +580,16 @@ class Follows:
         self.series = data.get("series", [])
         self.episodes = data.get("episodes", [])
         self.skipped = data.get("skipped", [])      # cancelled by hand, so not fetched again
-        self.open = data.get("recording", {})       # unfinished recordings: show id -> {"file", "spans"}
+        self.tests = data.get("tests", [])          # shows to record live as well, to compare with the download
+        self.open = {k if ":" in k else "years:" + k: v     # unfinished recordings: key -> {"file", "spans"}
+                     for k, v in data.get("recording", {}).items()}
         self.tries = {}
         self.wake = threading.Event()
         self.force = False
 
     def save(self):
         write_json(self.file, {"series": self.series, "episodes": self.episodes, "skipped": self.skipped,
-                               "recording": self.open})
+                               "recording": self.open, "tests": self.tests})
 
     # --- changes from the page
 
@@ -596,9 +598,11 @@ class Follows:
         with self.lock:
             if kind == "series" and not any(fold(s["name"]) == fold(show.label) for s in self.series):
                 self.series.append({"name": show.label, "program": show.program, "since": now, "skip": []})
-            elif kind == "episode" and not any(e["id"] == show.id for e in self.episodes):
-                self.episodes.append({"id": show.id, "key": show.key, "label": show.label, "title": show.title,
-                                      "name": show.name, "start": show.planned.isoformat()})
+            elif kind in ("episode", "test"):
+                entries = self.tests if kind == "test" else self.episodes
+                if not any(e["id"] == show.id for e in entries):
+                    entries.append({"id": show.id, "key": show.key, "label": show.label, "title": show.title,
+                                    "name": show.name, "start": show.planned.isoformat()})
             if show.id in self.skipped:
                 self.skipped.remove(show.id)
             self.save()
@@ -608,6 +612,8 @@ class Follows:
         with self.lock:
             if kind == "series":
                 self.series = [s for s in self.series if s["name"] != which]
+            elif kind == "test":
+                self.tests = [e for e in self.tests if e["id"] != which]
             else:
                 self.episodes = [e for e in self.episodes if e["id"] != which]
             self.save()
@@ -673,6 +679,10 @@ class Follows:
                     found[show.id] = show
         return [s for s in found.values() if s.id not in self.skipped]
 
+    def tested(self, shows):
+        with self.lock:
+            return [s for s in (self.find(e, shows) for e in self.tests) if s]
+
     # --- the regular check
 
     def check(self):
@@ -682,7 +692,7 @@ class Follows:
         shows = [s for day in self.programme.all_days().values() for s in day]
         now = datetime.now(timezone.utc)
         with self.lock:
-            before = json.dumps([self.episodes, self.skipped])
+            before = json.dumps([self.episodes, self.skipped, self.tests])
             wanted = [s for s in shows if any(self.wants(f, s) for f in self.series)]
             for episode in self.episodes:
                 show = self.find(episode, shows)
@@ -694,13 +704,18 @@ class Follows:
             # Saved episodes leave the list after a week.
             self.episodes = [e for e in self.episodes if not (
                 "years:" + e["id"] in self.library.saved and now - parse_time(e["start"]) > timedelta(days=7))]
+            for entry in self.tests:
+                show = self.find(entry, shows)
+                if show:
+                    entry.update(id=show.id, key=show.key, start=show.planned.isoformat())
+            self.tests = [e for e in self.tests if now - parse_time(e["start"]) < timedelta(days=DAYS_BACK)]
             for show in wanted:
                 job = self.downloads.jobs.get("years:" + show.id)
                 if job and job["state"] == "cancelled" and show.id not in self.skipped:
                     self.skipped.append(show.id)
                 if self.due(show, job, now):
                     self.downloads.add(show, "years")
-            if json.dumps([self.episodes, self.skipped]) != before:
+            if json.dumps([self.episodes, self.skipped, self.tests]) != before:
                 self.save()
 
     def due(self, show, job, now):
@@ -739,6 +754,7 @@ class Follows:
             return {"series": next((f["name"] for f in self.series if self.belongs(f, show)), None),
                     "off": any(self.belongs(f, show) and show.slot in f["skip"] for f in self.series),
                     "episode": any(e["id"] == show.id for e in self.episodes),
+                    "test": any(e["id"] == show.id for e in self.tests),
                     "auto": show.id not in self.skipped and (any(self.wants(f, show) for f in self.series)
                                                              or any(e["id"] == show.id for e in self.episodes))}
 
@@ -784,7 +800,15 @@ class Follows:
                                  "bad": note.startswith(("No longer", "Too old")),
                                  **(when(show) if show else {"day": vienna(start).strftime("%Y%m%d"),
                                                              "time": vienna(start).strftime("%H:%M")})})
-            return {"series": sorted(series, key=lambda x: fold(x["name"])),
+            tests = []
+            for e in self.tests:
+                show = self.find(e, shows)
+                lengths = [self.library.saved.get(f"{area}:{e['id']}", {}).get("file_seconds") for area in ("live", "years")]
+                tests.append({"id": e["id"], "name": show.name if show else e["name"], "live": lengths[0], "download": lengths[1],
+                              "over": (show.end if show else parse_time(e["start"])) <= now,
+                              "day": vienna(parse_time(e["start"])).strftime("%Y%m%d"),
+                              "time": vienna(parse_time(e["start"])).strftime("%H:%M")})
+            return {"tests": sorted(tests, key=lambda x: (x["day"], x["time"])), "series": sorted(series, key=lambda x: fold(x["name"])),
                     "episodes": sorted(episodes, key=lambda x: (x["day"], x["time"]))}
 
 
@@ -840,7 +864,7 @@ def capture(path, spans, until, stopped, progress=lambda: None):
 
 
 class Recorder:
-    """Records followed shows that ORF does not offer for download."""
+    """Records followed shows that ORF does not offer for download, and any show as a test."""
 
     def __init__(self, programme, follows, downloads):
         self.programme, self.follows, self.downloads = programme, follows, downloads
@@ -863,46 +887,48 @@ class Recorder:
         now, jobs = time.time(), self.downloads.jobs
         shows = self.shows()
         soon = False
-        for show in self.follows.wanted(shows):
-            job = jobs.get("years:" + show.id)
-            if show.offered or "years:" + show.id in self.library.saved or (job and job["state"] == "recording"):
+        for show, area in ([(s, "years") for s in self.follows.wanted(shows) if not s.offered]
+                           + [(s, "live") for s in self.follows.tested(shows)]):
+            key = f"{area}:{show.id}"
+            job = jobs.get(key)
+            if key in self.library.saved or (job and job["state"] == "recording"):
                 continue
             start, end = show.planned.timestamp(), show.end.timestamp()
             soon = soon or now < end and start - now < KEEP_AWAKE
             if start - LEAD <= now < end and not (job and now - job["ended"] < 60):
-                self.begin(show)
+                self.begin(show, area)
         self.keep_awake(soon or self.busy())
         # Left over from a run that was stopped in the middle of a show that has ended by now.
-        for show in shows:
-            job = jobs.get("years:" + show.id)
-            if show.id in self.follows.open and show.end.timestamp() + TAIL < now and not (
-                    job and job["state"] == "recording"):
-                self.finish_old(show)
+        known = {s.id: s for s in shows}
+        for key in list(self.follows.open):
+            show, job = known.get(key.split(":")[1]), jobs.get(key)
+            if show and show.end.timestamp() + TAIL < now and not (job and job["state"] == "recording"):
+                self.finish_old(show, key)
 
     def busy(self):
         return any(j["state"] == "recording" for j in list(self.downloads.jobs.values()))
 
-    def begin(self, show):
-        key = "years:" + show.id
-        job = {"key": key, "show": show, "area": "years", "state": "recording", "done": 0, "started": time.time(),
+    def begin(self, show, area):
+        key = f"{area}:{show.id}"
+        job = {"key": key, "show": show, "area": area, "state": "recording", "done": 0, "started": time.time(),
                "error": "", "cancel": False, "ended": 0}
         with self.downloads.lock:
             self.downloads.jobs[key] = job
         threading.Thread(target=self.work, args=(job,), daemon=True).start()
 
-    def open_part(self, show):
+    def open_part(self, show, key):
         """Path and spans of the unfinished recording: the one from before a restart, or a new one."""
         with self.follows.lock:
-            old = self.follows.open.get(show.id)
+            old = self.follows.open.get(key)
             if old and (self.library.root / old["file"]).is_file():
                 return self.library.root / old["file"], self.old_spans(old)
-            path = self.library.reserve(show, "years")
+            path = self.library.reserve(show, key.split(":")[0])
             self.library.release(path)
             part = path.with_name(f"{path.name}.{show.id}.rec")
             part.parent.mkdir(parents=True, exist_ok=True)
             part.write_bytes(id3_tag(show))
             spans = []
-            self.follows.open[show.id] = {"file": part.relative_to(self.library.root).as_posix(), "spans": spans}
+            self.follows.open[key] = {"file": part.relative_to(self.library.root).as_posix(), "spans": spans}
             self.follows.save()
             return part, spans
 
@@ -914,9 +940,9 @@ class Recorder:
         return spans
 
     def work(self, job):
-        show = job["show"]
+        show, key = job["show"], job["key"]
         try:
-            part, spans = self.open_part(show)
+            part, spans = self.open_part(show, key)
             print(f"recording live: {show.name}")
             count = [len(spans)]
 
@@ -936,14 +962,17 @@ class Recorder:
             with self.follows.lock:
                 self.follows.save()
             if job["cancel"]:
-                self.drop(show, part)
+                self.drop(key, part)
                 with self.follows.lock:
-                    self.follows.skipped.append(show.id)
+                    if job["area"] == "live":
+                        self.follows.tests = [e for e in self.follows.tests if e["id"] != show.id]
+                    else:
+                        self.follows.skipped.append(show.id)
                     self.follows.save()
                 raise Cancelled
             if self.downloads.stopping and time.time() < until():
                 raise Cancelled                 # goes on, or is finished, at the next start
-            self.finish(self.programme.shows.get(show.id, show), part, spans, problem)
+            self.finish(self.programme.shows.get(show.id, show), key, part, spans, problem)
             job["state"] = "saved"
         except Cancelled:
             job["state"] = "cancelled"
@@ -953,44 +982,44 @@ class Recorder:
         finally:
             job["ended"] = time.time()
 
-    def drop(self, show, part):
+    def drop(self, key, part):
         part.unlink(missing_ok=True)
         with self.follows.lock:
-            self.follows.open.pop(show.id, None)
+            self.follows.open.pop(key, None)
             self.follows.save()
 
-    def finish(self, show, part, spans, problem=""):
+    def finish(self, show, key, part, spans, problem=""):
         seconds = mp3_seconds(part)
         if not spans or seconds < SHORTEST:
-            self.drop(show, part)
+            self.drop(key, part)
             raise EOFError("nothing could be recorded" + (f": {problem}" if problem else ""))
         length = show.seconds
         heard = overlap(spans, show.start.timestamp(), show.end.timestamp())
         # Less sound in the file than time on the stream means that some of it got lost on the way.
         lost = max(0, sum(b - a for a, b in spans) - seconds - 30)
         missing = min(length, max(0, length - heard) + lost)
-        target = self.library.reserve(show, "years")
+        target = self.library.reserve(show, key.split(":")[0])
         try:
             part.replace(target)
         finally:
             self.library.release(target)
         os.utime(target, (show.planned.timestamp(),) * 2)
-        self.library.add("years:" + show.id, show, target, seconds, recorded=True, missing_seconds=round(missing))
+        self.library.add(key, show, target, seconds, recorded=True, missing_seconds=round(missing))
         with self.follows.lock:
-            self.follows.open.pop(show.id, None)
+            self.follows.open.pop(key, None)
             self.follows.save()
         print(f"recorded {target.relative_to(self.library.root)}"
               + (f" (about {missing / 60:.0f} min missing)" if missing >= 30 else ""))
 
-    def finish_old(self, show):
-        entry = self.follows.open[show.id]
+    def finish_old(self, show, key):
+        entry = self.follows.open[key]
         part = self.library.root / entry["file"]
         if not part.is_file():
             with self.follows.lock:
-                self.follows.open.pop(show.id)
+                self.follows.open.pop(key)
                 self.follows.save()
             return
-        self.finish(show, part, self.old_spans(entry))
+        self.finish(show, key, part, self.old_spans(entry))
 
     def keep_awake(self, on):
         if sys.platform != "darwin":
@@ -1002,8 +1031,8 @@ class Recorder:
             self.awake.wait()
             self.awake = None
 
-    def cancel(self, number):
-        job = self.downloads.jobs.get("years:" + number)
+    def cancel(self, number, area="years"):
+        job = self.downloads.jobs.get(f"{area}:{number}")
         if job and job["state"] == "recording":
             job["cancel"] = True
 
@@ -1173,7 +1202,13 @@ class App:
         show = self.programme.shows.get(str(data["id"]))
         if not show:
             raise ValueError("this show is no longer in the list; reload it")
-        self.follows.add("episode" if data["kind"] == "episode" else "series", show)
+        if data["kind"] == "test":
+            if show.state() != "later":
+                raise ValueError("this show is already over")
+            self.follows.pick(show, True)       # the download to compare with
+            self.follows.add("test", show)
+        else:
+            self.follows.add("episode" if data["kind"] == "episode" else "series", show)
 
     def pick(self, data):
         show = self.programme.shows.get(str(data["id"]))
@@ -1272,7 +1307,7 @@ def handler_for(app, port):
                        "/api/follow": app.follow,
                        "/api/pick": app.pick,
                        "/api/unfollow": lambda d: app.follows.remove(d["kind"], str(d["which"])),
-                       "/api/stop": lambda d: app.recorder.cancel(str(d["id"])),
+                       "/api/stop": lambda d: app.recorder.cancel(str(d["id"]), "live" if d.get("area") == "live" else "years"),
                        "/api/test": lambda d: app.recorder.start_test(),
                        "/api/slot": lambda d: app.follows.set_slot(str(d["name"]), str(d["slot"]), bool(d["on"])),
                        "/api/network": self.set_network,
