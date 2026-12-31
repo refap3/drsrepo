@@ -42,7 +42,8 @@ ALLOWED_HOSTS = ("orf.at", "apa.at", "ors-shoutcast.at")   # the only places aud
 REQUIRE_HTTPS = True
 USER_AGENT = "DRS-Downloader/0.1"
 FEED_MAX_AGE = 300        # seconds before the show list is fetched again
-DAYS_AHEAD = 28
+DAYS_AHEAD = 28           # shown day by day on the page
+DAYS_LISTED = 63          # looked through for live-only shows; ORF had about 8 weeks
 DAYS_BACK = 30            # ORF deletes each show exactly 30 days after it aired
 PAST_MAX_AGE = 24 * 3600  # the same for days that are over
 PLAN_MAX_AGE = 6 * 3600   # seconds before a day outside the main feed is fetched again
@@ -248,7 +249,8 @@ class Programme:
         """Fetch the coming weeks and the older days, where missing or out of date."""
         days = self.load()
         first, today = (datetime.strptime(d, "%Y%m%d") for d in (min(days), max(days)))
-        wanted = [today + timedelta(days=n) for n in range(1, DAYS_AHEAD + 1)]
+        wanted = [today + timedelta(days=n) for n in range(1, DAYS_LISTED + 1)]
+        far = (today + timedelta(days=DAYS_AHEAD)).strftime("%Y%m%d")      # ORF may have nothing yet after this
         day = first - timedelta(days=1)
         while day >= today - timedelta(days=DAYS_BACK):
             wanted.append(day)
@@ -276,13 +278,13 @@ class Programme:
             self.busy = False
         with self.lock:
             for day, shows, _ in results:
-                if shows or (shows is not None and day < min(days)):
+                if shows or (shows is not None and not min(days) <= day <= far):
                     self.others[day] = (shows, time.time())
                     self.shows.update({s.id: s for s in shows})
             self.others = {d: v for d, v in self.others.items() if d in wanted}
         if due:
             errors = [e for day, shows, e in results
-                      if shows is None or (not shows and day > max(days))]
+                      if shows is None or (not shows and max(days) < day <= far)]
             self.problem = max(errors, default="") or ("ORF sent an empty day" if errors else "")
 
     def all_days(self):
@@ -1123,13 +1125,14 @@ class App:
             self.follows.force = True
             self.follows.wake.set()
         today = max(feed)
+        far = (datetime.strptime(today, "%Y%m%d") + timedelta(days=DAYS_AHEAD)).strftime("%Y%m%d")
         entries = [(e, fold(e)) for e in self.excludes.entries()]
         result = []
         for day, shows in sorted(self.programme.all_days().items()):
             rows = []
             for s in shows:
-                if s.state() == "gone":
-                    continue
+                if s.state() == "gone" or (day > far and s.offered):
+                    continue                    # of the far days the page only needs the live-only shows
                 name, follow = fold(f"{s.series} {s.title}"), self.follows.mark(s)
                 hidden = next((e for e, f in entries if f in name), None)
                 rows.append({"id": s.id, "time": s.slot, "series": s.series, "label": s.label,
@@ -1138,8 +1141,8 @@ class App:
                              "hiddenBy": None if follow["series"] or follow["episode"] else hidden})
             if not rows:
                 continue
-            result.append({"day": day, "ahead": day > today, "shows": rows})
-        return {"days": result, "today": today, "folder": str(self.library.root), "mbPerMinute": MB_PER_MINUTE,
+            result.append({"day": day, "ahead": day > today, "far": day > far, "shows": rows})
+        return {"days": result, "today": today, "lastDay": max(d for d, shows in self.programme.all_days().items() if shows), "folder": str(self.library.root), "mbPerMinute": MB_PER_MINUTE,
                 "follows": self.follows.view()}
 
     def status(self):

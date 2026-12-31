@@ -349,6 +349,22 @@ class Following(Downloading):
         self.check()
         self.assertEqual(FakeOrf.hits[404], 2)
 
+    def test_far_days_only_bring_live_only_shows(self):
+        far = datetime(2026, 12, 30) + timedelta(days=45)
+        FakeOrf.others = {int((datetime(2026, 12, 30) + timedelta(days=n)).strftime("%Y%m%d")): [show(100 + n, self.now + timedelta(days=n))]
+                          for n in range(1, 29)}
+        FakeOrf.others[int(far.strftime("%Y%m%d"))] = [show(1, self.now + timedelta(days=45)),
+                                                       show(2, self.now + timedelta(days=45), isOnDemand=False)]
+        FakeOrf.shows = [self.at(3, -1)]
+        self.app.programme.load(True)
+        self.app.programme.load_others()
+        self.assertEqual(self.app.programme.problem, "")                    # empty days that far ahead are normal
+        listing = self.app.listing(False)
+        self.assertEqual([(d["day"], [s["id"] for s in d["shows"]]) for d in listing["days"] if d["far"]], [("20270213", ["2"])])
+        self.assertEqual((len(listing["days"]), listing["lastDay"]), (30, "20270213"))
+        self.app.pick({"id": 2, "on": True})
+        self.assertEqual(self.f.view()["episodes"][0]["live"], True)
+
     def test_deleted_and_expired(self):
         soon, over = ((self.now + timedelta(hours=h)).isoformat() for h in (1, -1))
         FakeOrf.others = {20261201: [show(1, self.now - timedelta(days=30), title="A", expiry=over),
@@ -379,6 +395,7 @@ class Recording(Following):
     test_series = test_tick_box = test_slot_switched_off = test_episode_followed_through_changes = None
     test_vanished_episode_and_failed_day = test_live_only_is_shown = None
     test_cancelled_stays_cancelled_and_failed_waits = test_catches_up_on_older_days = test_deleted_and_expired = None
+    test_far_days_only_bring_live_only_shows = None
 
     def live_show(self, begins, lasts, number=1):
         start = datetime.now(timezone.utc) + timedelta(seconds=begins)
@@ -397,7 +414,7 @@ class Recording(Following):
         return None
 
     def test_records(self):
-        self.live_show(1.5, 3)
+        self.live_show(3, 3)
         self.app.recorder.check()
         self.assertEqual(self.app.downloads.view(), {})                     # too early
         saved = self.record()

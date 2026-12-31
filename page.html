@@ -131,6 +131,8 @@ const minutes = s => { const m = Math.round(s/60); return m < 60 ? m + " min" : 
 const size = s => { const mb = s/60*data.mbPerMinute; return mb < 1000 ? Math.round(mb) + " MB" : (mb/1000).toFixed(1) + " GB"; };
 const left = j => j.left == null ? "" : j.left < 60 ? ", under 1 min left" : ", about " + Math.round(j.left/60) + " min left";
 const every = () => data.days.flatMap(d => d.shows);
+const near = () => data.days.filter(d => !d.far);        // the days of the calendar
+const liveOnly = () => data.days.map(d => ({day: d.day, shows: d.shows.filter(s => s.state === "later" && !s.offered)})).filter(d => d.shows.length);
 
 function visible() {
   const words = $("search").value.toLowerCase().split(/\s+/).filter(Boolean);
@@ -207,6 +209,13 @@ function row(s) {
 }
 const searching = () => !!$("search").value.trim();
 const dayFull = (d, time) => dayName(d) + ", " + time;
+function livePage() {
+  const list = $("list"), days = liveOnly(), last = data.lastDay;
+  list.replaceChildren(el("p", "note", "ORF won’t offer these shows for download. Tick one and it is recorded while it airs, if the computer with the downloader is awake."
+    + (last ? ` ORF’s programme currently reaches to ${dayName(last, true)}.` : "") + " Excluded shows are listed here too."));
+  for (const d of days) list.append(el("h2", "", dayName(d.day, true)), ...d.shows.map(row));
+  if (!days.length) list.append(el("p", "note", status.busy ? "The programme is still loading." : "ORF has not marked any coming show as live only."));
+}
 function settings() {
   attempt(async () => {
     const net = await api("/api/network"), list = $("list");
@@ -276,11 +285,11 @@ function followed() {
 }
 // Next and previous run through the past days and the coming weeks as one row of days.
 function target(by) {
-  const at = data.days.findIndex(d => d.day === day), to = Math.max(0, Math.min(data.days.length - 1, at + by));
-  return at < 0 || to === at ? null : data.days[to];
+  const all = near(), at = all.findIndex(d => d.day === day), to = Math.max(0, Math.min(all.length - 1, at + by));
+  return at < 0 || to === at ? null : all[to];
 }
 function steps() {
-  $("steps").hidden = view === "follow" || view === "settings" || searching() || !day;
+  $("steps").hidden = ["live", "follow", "settings"].includes(view) || searching() || !day;
   if (!day) return;
   $("where").textContent = day === data.today ? "Today" : dayName(day);
   for (const b of $("steps").querySelectorAll("[data-step]")) b.disabled = !target(+b.dataset.step);
@@ -293,15 +302,16 @@ function go(d) {
 for (const b of $("steps").querySelectorAll("[data-step]")) b.onclick = () => go(target(+b.dataset.step));
 $("today").onclick = () => go(data.days.find(d => d.day === data.today));
 function draw() {
+  const live = liveOnly().reduce((n, d) => n + d.shows.length, 0);
   const f = data.follows, count = f.series.length + f.episodes.length;
   const bad = f.series.reduce((n, s) => n + s.live.filter(l => liveText(l.id, l.over)[1]).length, 0)
     + f.episodes.filter(e => e.bad || (e.live && liveText(e.job, e.over)[1])).length;
-  $("views").replaceChildren(...[["past", "Past 30 days"], ["ahead", "Next 4 weeks"], ["follow", "Following" + (count ? ` (${count})` : "") + (bad ? `, ${bad} with a problem` : "")], ...(LOCAL ? [["settings", "Settings"]] : [])].map(([v, text]) => {
+  $("views").replaceChildren(...[["past", "Past 30 days"], ["ahead", "Next 4 weeks"], ["live", "Live only" + (live ? ` (${live})` : "")], ["follow", "Following" + (count ? ` (${count})` : "") + (bad ? `, ${bad} with a problem` : "")], ...(LOCAL ? [["settings", "Settings"]] : [])].map(([v, text]) => {
     const b = el("button", "", text); b.setAttribute("aria-pressed", v === view && !searching());
     b.onclick = () => { view = v; $("search").value = ""; asking = false; pickDay(); draw(); };
     return b;
   }));
-  const shown = (view === "follow" || view === "settings") && !searching() ? [] : daysOf(view);
+  const shown = ["live", "follow", "settings"].includes(view) && !searching() ? [] : daysOf(view);
   $("days").className = shown.length ? "weeks" : "";
   const heads = shown.length ? ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map(n => { const h = el("span", "", n); h.setAttribute("aria-hidden", "true"); return h; }) : [];
   $("days").replaceChildren(...heads, ...shown.map(d => {
@@ -312,6 +322,7 @@ function draw() {
     return b;
   }));
   bar(); steps();
+  if (view === "live" && !searching()) return livePage();
   if (view === "follow" && !searching()) return followed();
   if (view === "settings" && !searching()) return $("allow") ? null : settings();      // keep what is being typed
   const list = $("list"), days = visible(); list.replaceChildren();
@@ -333,7 +344,7 @@ function draw() {
   }
   if (!days.length) list.append(el("p", "note", view === "ahead" && !shown.length ? "The coming weeks are still loading." : "No shows here. “Show excluded” may bring some back."));
 }
-const daysOf = v => v === "ahead" ? data.days.filter(d => d.ahead) : data.days.filter(d => !d.ahead);
+const daysOf = v => near().filter(d => d.ahead === (v === "ahead"));
 function pickDay() { const days = daysOf(view); if (!days.some(d => d.day === day)) day = firstDay(days); }
 const firstDay = days => view === "past" && days.some(d => d.day === data.today) ? data.today : days[0] && days[0].day;
 function cloneShows() { return (data.days.find(d => d.day === day) || {shows:[]}).shows.filter(s => s.state === "ready" && !status.saved["clone:" + s.id]); }

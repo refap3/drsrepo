@@ -63,7 +63,7 @@ The program downloads 4 shows at once, and each keeps that speed.
 
 ## Shows without a download
 
-ORF does not offer every show for download. Those are marked "Live only". If you follow one, it is recorded from ORF's live stream:
+ORF does not offer every show for download. Those are marked "Live only", and the tab of that name lists all of them that ORF has in its programme, about 8 weeks ahead. If you follow one, it is recorded from ORF's live stream:
 
 - The computer must be on, awake and online while the show airs, and the program must be running.
   The program stops a Mac from falling asleep from an hour before until the end, but a closed lid still sends it to sleep.
