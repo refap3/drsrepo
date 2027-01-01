@@ -38,6 +38,10 @@ button.link { border:0; background:none; color:var(--soft); text-align:left; tex
 a.link { color:var(--soft); font-size:14px; padding:4px 0; }
 .links.play { column-gap:18px; }
 .links.play button { color:var(--accent); }
+#trash { margin-top:10px; } #trash[hidden], #ask:empty { display:none; } #ask { flex:1 0 100%; font-weight:600; }
+.pick { display:grid; grid-template-columns:24px 1fr; gap:10px; padding:13px 0; border-top:1px solid var(--line); }
+.pick input { width:18px; height:18px; margin:3px 0 0; accent-color:var(--accent); }
+.pick label { display:block; cursor:pointer; overflow-wrap:anywhere; }
 #player { margin-bottom:10px; }
 #player[hidden] { display:none; }
 #player .line { justify-content:space-between; flex-wrap:nowrap; }
@@ -106,6 +110,7 @@ h2 { font-size:18px; margin:22px 0 10px; }
     <button id="cancel" hidden>Cancel downloads</button>
     <button id="folder">Open folder</button>
   </div>
+  <div class="line" id="trash" hidden><span id="ask" role="status"></span><button id="unmark"></button><button id="kill"></button></div>
   <div id="progress" role="status"></div>
 </div></div>
 <script>
@@ -167,17 +172,24 @@ const speed = key => { const s = (status.speed || {})[key]; return s ? `, ${s[0]
 const savedText = key => key in (status.recorded || {}) ? "Recorded live" + (missing(key) ? `, about ${missing(key)} min missing` : "") : "Saved" + speed(key);
 const fileOf = (key, save) => "/file?" + new URLSearchParams(save ? {key, save: 1} : {key});
 const deleted = key => (status.deleted || []).includes(key);
-function remover(key, name) {
-  const box = el("div", "links play"), b = el("button", "link", "Delete");
-  b.onclick = () => {
-    const yes = el("button", "link", "Yes, delete"), no = el("button", "link", "Keep");
-    no.onclick = () => box.replaceChildren(b);
-    yes.onclick = () => attempt(async () => { await api("/api/delete", {key}); if (playing === key) $("shut").onclick(); await poll(); });
-    b.setAttribute("aria-label", "Delete " + name);
-    box.replaceChildren(el("span", "text", "Delete this file for good?"), yes, no); no.focus();
-  };
-  box.append(b); return box;
+const doomed = new Map();                // saved files ticked for deleting: key -> bytes
+let sure = false;
+function trash() {
+  const on = view === "saved" && !searching(), n = doomed.size, files = n === 1 ? "1 file" : n + " files";
+  const mb = [...doomed.values()].reduce((a, x) => a + x, 0) / 1e6, much = mb < 1000 ? Math.round(mb) + " MB" : (mb/1000).toFixed(1) + " GB";
+  if (!on || !n) sure = false;
+  $("trash").hidden = !on || !n;
+  $("ask").textContent = sure ? `Delete ${files} (${much}) for good?` : "";
+  $("unmark").textContent = sure ? "Keep" : "Clear selection";
+  $("kill").textContent = sure ? "Yes, delete" : `Delete ${n} selected (${much})`; $("kill").className = sure ? "main" : "";
+  room();
 }
+$("kill").onclick = () => {
+  if (!sure) { sure = true; return trash(); }
+  const keys = [...doomed.keys()]; sure = false; doomed.clear(); trash();
+  attempt(async () => { if (keys.includes(playing) && !$("player").hidden) $("shut").onclick(); try { await api("/api/delete", {keys}); } finally { await poll(); } });
+};
+$("unmark").onclick = () => { if (sure) sure = false; else { doomed.clear(); for (const b of $("list").querySelectorAll("input")) b.checked = false; } trash(); };
 let playing = "";
 function playLinks(key, name) {
   const box = el("div", "links play"), b = el("button", "link", "Play"), a = el("a", "link", "Download to this device");
@@ -191,7 +203,7 @@ function play(key, name) {
   if ("mediaSession" in navigator) navigator.mediaSession.metadata = new MediaMetadata({title: name, artist: "Ö1"});
   room();
 }
-const room = () => document.body.style.paddingBottom = $("player").hidden ? "" : document.querySelector(".bar").offsetHeight + 30 + "px";
+const room = () => document.body.style.paddingBottom = $("player").hidden && $("trash").hidden ? "" : document.querySelector(".bar").offsetHeight + 30 + "px";
 const jump = by => { const a = $("audio"); if (a.duration) a.currentTime = Math.max(0, Math.min(a.duration, a.currentTime + by)); };
 $("back").onclick = () => jump(-15); $("forth").onclick = () => jump(30);
 for (const r of [0.75, 1, 1.25, 1.5, 1.75, 2]) $("rate").add(new Option(r + "× speed", r));
@@ -222,16 +234,22 @@ function savedPage() {
   attempt(async () => {
     const {saved} = await api("/api/saved"), list = $("list");
     if (view !== "saved" || searching()) return;
+    const here = new Set(saved.map(s => s.key)); for (const k of doomed.keys()) if (!here.has(k)) doomed.delete(k);
     list.replaceChildren(); let last = "";
+    const all = el("button", "link", "Select all"); all.onclick = () => { for (const s of saved) doomed.set(s.key, s.bytes); sure = false; savedPage(); };
+    if (saved.length) list.append(all);
     if (!saved.length) list.append(el("p", "note", "Nothing saved yet."));
     for (const s of saved) {
       const at = s.aired.slice(0, 10).replaceAll("-", "");
       if (at !== last) list.append(el("h2", "", dayName(last = at, true)));
-      const item = el("div", "item"), left = el("div"), kind = [s.area === "clone" && "CLONE", s.live && "Recorded live"].filter(Boolean);
-      left.append(el("div", "name", s.show), el("div", "text", [s.aired.slice(11, 16), minutes(s.seconds).trim(), Math.round(s.bytes/1e6) + " MB", ...kind].join(", ")),
-        playLinks(s.key, s.show + (s.area === "live" ? " (live)" : "")), remover(s.key, s.show));
-      item.append(left); list.append(item);
+      const item = el("div", "pick"), left = el("div"), label = el("label"), box = el("input"), kind = [s.area === "clone" && "CLONE", s.live && "Recorded live"].filter(Boolean);
+      box.type = "checkbox"; box.id = "f" + s.key; label.htmlFor = box.id; box.checked = doomed.has(s.key);
+      box.onchange = () => { box.checked ? doomed.set(s.key, s.bytes) : doomed.delete(s.key); sure = false; trash(); };
+      label.append(el("div", "name", s.show), el("div", "text", [s.aired.slice(11, 16), minutes(s.seconds).trim(), Math.round(s.bytes/1e6) + " MB", ...kind].join(", ")));
+      left.append(label, playLinks(s.key, s.show + (s.area === "live" ? " (live)" : "")));
+      item.append(box, left); list.append(item);
     }
+    trash();
   });
 }
 function liveText(id, over) {       // [text, is it a problem]
@@ -431,7 +449,7 @@ function draw() {
     b.onclick = () => { day = d.day; $("search").value = ""; asking = false; draw(); };
     return b;
   }));
-  bar(); steps();
+  bar(); steps(); trash();
   if (view === "saved" && !searching()) return savedPage();
   if (view === "live" && !searching()) return livePage();
   if (view === "follow" && !searching()) return followed();

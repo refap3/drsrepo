@@ -399,13 +399,20 @@ class Library:
             return None
         return path if self.root.resolve() in path.resolve().parents else None
 
-    def delete(self, key):
-        """Delete the file. The entry stays, so that a followed show is not fetched again by itself."""
-        path = self.playable(key) if key in self.saved else None
-        if not path:
-            raise ValueError("this file is not there any more")
-        path.unlink()
-        print(f"deleted {path.relative_to(self.root)}")
+    def delete(self, keys):
+        """Delete the files. The entries stay, so that a followed show is not fetched again by itself."""
+        failed = []
+        for key in keys:
+            path = self.playable(key) if key in self.saved else None
+            if not path:
+                continue                        # already gone, for example deleted on another device
+            try:
+                path.unlink()
+                print(f"deleted {path.relative_to(self.root)}")
+            except OSError as error:
+                failed.append(f"{path.name}: {explain(error)}")
+        if failed:
+            raise OSError("not deleted: " + "; ".join(failed))
 
     def listing(self):
         """Everything that was saved and is still there, newest show first."""
@@ -1385,7 +1392,7 @@ def handler_for(app, port):
                        "/api/unhide": lambda d: app.excludes.remove(str(d["entry"])),
                        "/api/follow": app.follow,
                        "/api/pick": app.pick,
-                       "/api/delete": lambda d: app.library.delete(str(d["key"])),
+                       "/api/delete": lambda d: app.library.delete([str(k) for k in d["keys"]]),
                        "/api/unfollow": lambda d: app.follows.remove(d["kind"], str(d["which"])),
                        "/api/stop": lambda d: app.recorder.cancel(str(d["id"]), "live" if d.get("area") == "live" else "years"),
                        "/api/test": lambda d: app.recorder.start_test(),

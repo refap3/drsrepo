@@ -34,7 +34,7 @@ If a computer is refused, "Settings" shows its address and offers to allow it.
 
 ## Playing
 
-"Saved" lists everything the program has saved, with "Play", "Download to this device" and "Delete". A deleted show is not fetched again by itself; while ORF still has it, you can tick it again. This also works on a phone, once "Network access" lets it in.
+"Saved" lists everything the program has saved, with "Play" and "Download to this device". Tick one or more shows, or "Select all", to delete them; it asks once. A deleted show is not fetched again by itself; while ORF still has it, you can tick it again. This also works on a phone, once "Network access" lets it in.
 With Tailscale, allow the phone's own Tailscale address, or `100.64.0.0/10` for all your Tailscale devices, and open `http://` + the computer's Tailscale address + `:8020`.
 The player has speed, jump buttons and, where the browser knows a device, "Cast" or "AirPlay".
 A phone may tell the cast device to fetch the file itself. Such a device can't pass a login such as Cloudflare Access and is not in your Tailscale network.
