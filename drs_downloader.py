@@ -52,8 +52,8 @@ CHECK_EVERY = 60          # seconds between looks for finished shows to download
 SETTLE = 600              # seconds after the end before a followed show is fetched
 FOLLOW_RETRY = 600        # seconds before a failed followed show is tried again; triples up to 6 hours
 PARALLEL = 4              # downloads at the same time; ORF sends each one at about 10 times playing speed
-LEAD = 120                # seconds a live recording starts before the planned time
-TAIL = 180                # seconds it goes on after the end; ORF is rarely more than a minute off
+LEAD = 60                 # seconds a live recording starts before the planned time
+TAIL = 120                # seconds it goes on after the end; ORF is rarely more than a minute off
 RECORD_EVERY = 5          # seconds between looks for shows to record
 STALL = 20                # seconds without data before the live stream is opened again
 RECONNECT = 3             # seconds between attempts to open the live stream
@@ -64,7 +64,7 @@ HOME_NETWORKS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10
 BRANCH = "downloader"     # the branch new versions come from
 PULL_EVERY = 600          # seconds between looks for a new version
 ATTEMPTS = 3
-TEST_FILE = "recording-test.mp3"
+TEST_FILE = "live-1-minute.mp3"
 RETRY_WAIT = 5            # seconds, multiplied by the attempt number
 MISSING_OK = 5            # seconds a file may be shorter than ORF's stated length
 MB_PER_MINUTE = 1.44      # 192 kbit/s, for size estimates only
@@ -398,6 +398,14 @@ class Library:
         if not path or path.suffix.lower() != ".mp3" or not path.is_file():
             return None
         return path if self.root.resolve() in path.resolve().parents else None
+
+    def delete(self, key):
+        """Delete the file. The entry stays, so that a followed show is not fetched again by itself."""
+        path = self.playable(key) if key in self.saved else None
+        if not path:
+            raise ValueError("this file is not there any more")
+        path.unlink()
+        print(f"deleted {path.relative_to(self.root)}")
 
     def listing(self):
         """Everything that was saved and is still there, newest show first."""
@@ -1067,9 +1075,9 @@ class Recorder:
             seconds = mp3_seconds(path)
             if seconds < length * 0.8 or problem:
                 raise EOFError(f"{problem or 'the sound is too short'}; {seconds:.0f} seconds arrived")
-            self.test = {"state": "ok", "text": "It works. Listen to recording-test.mp3 in the folder."}
+            self.test = {"state": "ok", "text": f"It works. The minute is saved as {TEST_FILE}."}
         except Exception as error:
-            self.test = {"state": "failed", "text": f"The test failed: {explain(error)}"}
+            self.test = {"state": "failed", "text": f"Recording failed: {explain(error)}"}
 
 
 # ---------- network access ----------
@@ -1199,11 +1207,12 @@ class App:
             # TEMPORARY speed factor: playing time divided by download time of the attempt that worked
             speed = {k: [v["file_seconds"] / v["download_seconds"], v["attempts"]]
                      for k, v in self.library.saved.items() if v.get("download_seconds")}
-        saved = {k: f for k, f in saved.items() if (self.library.root / f).is_file()}
+        there = {k: f for k, f in saved.items() if (self.library.root / f).is_file()}
+        deleted, saved = [k for k in saved if k not in there], there
         # The page loads the list again when "version" changes.
         version = f"{self.programme.loaded}/{len(self.programme.others)}/" \
                   f"{max((t for _, t in list(self.programme.others.values())), default=0)}"
-        return {"jobs": self.downloads.view(), "speed": speed, "saved": saved, "recorded": recorded,
+        return {"jobs": self.downloads.view(), "speed": speed, "saved": saved, "deleted": deleted, "recorded": recorded,
                 "test": self.recorder.test, "build": BUILD, "version": version,
                 "busy": self.programme.busy or self.follows.force, "problem": self.programme.problem, "free": shutil.disk_usage(self.library.root).free}
 
@@ -1335,7 +1344,6 @@ def handler_for(app, port):
             self.send_header("Content-Length", str(last - first + 1))
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "private, no-cache")
-            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.send_header("X-Content-Type-Options", "nosniff")
             kind = "attachment" if "save" in query else "inline"
             self.send_header("Content-Disposition", f"{kind}; filename*=UTF-8''{urllib.parse.quote(path.name, safe='')}")
@@ -1377,6 +1385,7 @@ def handler_for(app, port):
                        "/api/unhide": lambda d: app.excludes.remove(str(d["entry"])),
                        "/api/follow": app.follow,
                        "/api/pick": app.pick,
+                       "/api/delete": lambda d: app.library.delete(str(d["key"])),
                        "/api/unfollow": lambda d: app.follows.remove(d["kind"], str(d["which"])),
                        "/api/stop": lambda d: app.recorder.cancel(str(d["id"]), "live" if d.get("area") == "live" else "years"),
                        "/api/test": lambda d: app.recorder.start_test(),

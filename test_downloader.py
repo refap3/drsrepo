@@ -604,6 +604,16 @@ class Playing(unittest.TestCase):
         self.assertEqual(self.get("years:1", Range="bytes=256000-")[0], 416)
         self.assertEqual(self.app.sending, [])
 
+    def test_delete(self):
+        for key in ("years:2", "years:3", "years:4", "years:9", "test"):
+            self.assertRaises(ValueError, self.app.library.delete, key)
+        self.assertTrue((self.root.parent / "secret.mp3").exists() and (self.root / "drs-follows.json").exists())
+        self.app.library.delete("years:1")
+        self.assertFalse((self.root / "2026/30-Größe.mp3").exists())
+        self.assertEqual(self.app.library.listing(), {"saved": []})
+        self.assertIn("years:1", self.app.library.saved)            # so a followed show is not fetched again
+        self.assertIn("years:1", self.app.status()["deleted"])
+
     def test_nothing_else_is_sent(self):
         for key in ("years:2", "years:3", "years:4", "years:5", "years:9", "test", "", "../secret.mp3"):
             self.assertEqual(self.get(key)[0], 404, key)

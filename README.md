@@ -34,8 +34,10 @@ If a computer is refused, "Settings" shows its address and offers to allow it.
 
 ## Playing
 
-"Saved" lists everything the program has saved, with "Play" and "Download to this device". This also works on a phone, once "Network access" lets it in.
+"Saved" lists everything the program has saved, with "Play", "Download to this device" and "Delete". A deleted show is not fetched again by itself; while ORF still has it, you can tick it again. This also works on a phone, once "Network access" lets it in.
 With Tailscale, allow the phone's own Tailscale address, or `100.64.0.0/10` for all your Tailscale devices, and open `http://` + the computer's Tailscale address + `:8020`.
+The player has speed, jump buttons and, where the browser knows a device, "Cast" or "AirPlay".
+A phone may tell the cast device to fetch the file itself. Such a device can't pass a login such as Cloudflare Access and is not in your Tailscale network.
 Only MP3 files that the program saved in the target folder are sent out.
 
 ## Files
@@ -73,12 +75,12 @@ ORF does not offer every show for download. Those are marked "Live only", and th
 
 - The computer must be on, awake and online while the show airs, and the program must be running.
   The program stops a Mac from falling asleep from an hour before until the end, but a closed lid still sends it to sleep.
-- Recording runs from 2 minutes before the planned start to 3 minutes after the end, so expect a little of the neighbouring shows.
+- Recording runs from 1 minute before the planned start to 2 minutes after the end, so expect a little of the neighbouring shows.
 - If the stream breaks off, it is opened again. If the program is restarted during the show, the recording goes on.
   What is missing is shown next to the show.
-- "Test live recording" under any coming show records it live and downloads it too, so you can compare the two.
+- "Also record live" under any coming show records it live and downloads it too, so you can compare the two.
   The recording is saved next to the download, with "(live)" in its name.
-- "Test live recording for 1 minute" under "Following" writes `recording-test.mp3`.
+- "Record live for 1 minute" under "Following" writes `live-1-minute.mp3`.
 - Whether a show is live only comes from ORF. If ORF withdraws a download only after the show has aired, it cannot be recorded any more.
 
 ## Exclude list
