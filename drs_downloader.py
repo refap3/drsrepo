@@ -1428,7 +1428,7 @@ def running_status(port):
     try:
         with opener.open(address + "/", timeout=5) as answer:
             page = answer.read().decode("utf-8", "replace")
-        token = re.search(r'const TOKEN = "([^"]+)"', page)
+        token = re.search(r'\bTOKEN = "([^"]+)"', page)
         if "<title>DRS downloader</title>" not in page or not token:
             return None
         with opener.open(urllib.request.Request(address + "/api/status", headers={"X-DRS-Token": token[1]}), timeout=5) as answer:

@@ -673,6 +673,16 @@ class Small(unittest.TestCase):
         self.assertIsNone(drs.running_status(server.server_port))
         self.assertEqual(drs.stop_old(server.server_port), "")
 
+    def test_a_running_downloader_is_recognised(self):
+        with tempfile.TemporaryDirectory() as folder:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            server.RequestHandlerClass = drs.handler_for(drs.App(Path(folder)), server.server_port)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.assertEqual((drs.running_status(server.server_port) or {}).get("build"), drs.BUILD)
+            self.assertEqual(drs.stop_old(server.server_port), "same")
+
     def test_titles(self):
         self.assertEqual(drs.file_title('Best of "Vorgestellt"?'), "Best of Vorgestellt")
         self.assertEqual(drs.file_title("../../x"), "-..-x")
