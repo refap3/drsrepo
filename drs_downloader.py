@@ -67,6 +67,9 @@ ATTEMPTS = 3
 TEST_FILE = "live-1-minute.mp3"
 RETRY_WAIT = 5            # seconds, multiplied by the attempt number
 MISSING_OK = 5            # seconds a file may be shorter than ORF's stated length
+SHARE_EVERY = 60          # seconds between looks for files to copy to the share, if nothing new was saved
+SHARE_WAIT = 1800         # longest pause after failures
+SHARE_TIMEOUT = 3600      # seconds for one file
 MB_PER_MINUTE = 1.44      # 192 kbit/s, for size estimates only
 
 
@@ -383,6 +386,7 @@ class Library:
         self.file = root / "drs-downloads.json"
         self.lock = threading.RLock()
         self.reserved = set()
+        self.share = None           # set by App if finished files are to be copied to a Windows share
         root.mkdir(parents=True, exist_ok=True)
         self.saved = read_json(self.file) or {}
 
@@ -419,7 +423,8 @@ class Library:
         with self.lock:
             entries = list(self.saved.items())
         shows = [{"key": key, "show": e["show"], "aired": e["aired"], "seconds": e["file_seconds"], "bytes": e["bytes"],
-                  "live": bool(e.get("recorded")), "area": key.split(":")[0]} for key, e in entries if self.playable(key)]
+                  "live": bool(e.get("recorded")), "area": key.split(":")[0],
+                  "share": e.get("share")} for key, e in entries if self.playable(key)]
         return {"saved": sorted(shows, key=lambda x: x["aired"], reverse=True)}
 
     def reserve(self, show, area):
@@ -448,7 +453,161 @@ class Library:
                                "aired": vienna(show.planned).isoformat(), "orf_seconds": round(show.seconds),
                                "file_seconds": round(seconds, 1), "bytes": path.stat().st_size,
                                "saved": datetime.now().astimezone().isoformat(timespec="seconds"), **more}
+            if self.share:
+                self.saved[key]["share"] = ""       # still to be copied
             write_json(self.file, self.saved)
+        if self.share:
+            self.share.wake.set()
+
+
+class Share:
+    """Copies every finished file to a Windows share with smbclient. The file here stays.
+
+    address is //server/share or //server/share/folder; login is a file with username=, password= and domain= lines.
+    What is still to be copied is kept in drs-downloads.json, so a restart or a server that is off loses nothing.
+    """
+    ADDRESS = re.compile(r"//([A-Za-z0-9._-]+)/([A-Za-z0-9._ $-]+)((?:/[A-Za-z0-9._ -]+)*)/?")
+    ABSENT = ("NT_STATUS_NO_SUCH_FILE", "NT_STATUS_OBJECT_NAME_NOT_FOUND", "NT_STATUS_OBJECT_PATH_NOT_FOUND")
+    REASONS = {"LOGON_FAILURE": "the server refused the user name or password",
+               "ACCESS_DENIED": "this user may not write there", "BAD_NETWORK_NAME": "the server has no share of that name",
+               "OBJECT_NAME_NOT_FOUND": "the folder does not exist on the share",
+               "OBJECT_PATH_NOT_FOUND": "the folder does not exist on the share", "HOST_UNREACHABLE": "the server can't be reached", "IO_TIMEOUT": "the server does not answer",
+               "CONNECTION_REFUSED": "the server does not accept connections", "NOT_FOUND": "the server was not found",
+               "DISK_FULL": "the disk of the server is full", "ACCOUNT_LOCKED_OUT": "the account is locked"}
+
+    def __init__(self, library, address, login):
+        found = self.ADDRESS.fullmatch(address.strip())
+        if not found or ".." in address.split("/"):
+            raise ValueError(f"“{address}” is not a share like //192.168.1.5/DRSdownloads")
+        self.library, self.address, self.login = library, address.strip().rstrip("/"), login
+        self.service = f"//{found[1]}/{found[2]}"
+        self.base = [part for part in found[3].split("/") if part]
+        self.wake = threading.Event()
+        self.problem = ""
+
+    def smb(self, *commands):
+        """Output of smbclient. Its exit code only tells about the last command, so callers look at the result."""
+        try:
+            done = subprocess.run(["smbclient", self.service, "-A", self.login, "-c", ";".join(commands)], cwd=self.library.root,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=SHARE_TIMEOUT)
+        except FileNotFoundError:
+            raise OSError("smbclient is not installed") from None
+        except subprocess.TimeoutExpired:
+            raise OSError("the server is too slow or stopped answering") from None
+        return done.stdout.decode("utf-8", "replace")
+
+    def reason(self, output):
+        codes = [c for c in re.findall(r"NT_STATUS_(\w+)", output) if c != "OBJECT_NAME_COLLISION"]
+        for code in codes:
+            for part, text in self.REASONS.items():
+                if part in code:
+                    return text
+        return codes[-1] if codes else (output.strip().splitlines() or ["no answer from smbclient"])[-1]
+
+    def remote(self, *parts):
+        return '"' + "\\".join([*self.base, *parts]) + '"'
+
+    def size(self, path):
+        """Bytes of a file on the share, or None if it is not there."""
+        output = self.smb(f"ls {path}")
+        found = re.search(r"^  .+?\s+[A-Z]*\s+(\d+)  \w{3} \w{3} +\d+ [\d:]+ \d{4}$", output, re.M)
+        if found:
+            return int(found[1])
+        if any(code in output for code in self.ABSENT):
+            return None
+        raise OSError(self.reason(output))
+
+    def copy(self, entry):
+        """Copy one saved file and return where it is on the share. Nothing there is ever overwritten."""
+        local = self.library.root / entry["file"]
+        size = local.stat().st_size
+        *folders, name = entry["file"].split("/")
+        stem, aired = name[:-len(".mp3")], parse_time(entry["aired"])
+        names = [stem]
+        if not stem.startswith(aired.strftime("%d-%H%M-")):
+            names.append(aired.strftime("%d-%H%M-") + stem[3:])
+        names += [f"{names[-1]} ({n})" for n in range(2, 100)]
+        for stem in names:
+            there = self.size(self.remote(*folders, stem + ".mp3"))
+            if there == size:                   # copied before, but the program was stopped before it could note that
+                return "/".join([*folders, stem + ".mp3"])
+            if there is None:
+                break
+        else:
+            raise OSError("no free file name")
+        target, part = self.remote(*folders, stem + ".mp3"), self.remote(*folders, stem + ".mp3.part")
+        depth = len(self.base)
+        every = [*self.base, *folders]
+        made = ['mkdir "' + "\\".join(every[:n]) + '"' for n in range(depth + 1, len(every) + 1)]
+        when = time.strftime("%Y:%m:%d-%H:%M:%S", time.localtime(aired.timestamp()))
+        output = self.smb(*made, f'put "{entry["file"]}" {part}')
+        if self.size(part) != size:
+            raise OSError(self.reason(output))
+        output = self.smb(f"utimes {part} -1 -1 {when} -1", f"rename {part} {target}")
+        if self.size(target) != size:
+            raise OSError(self.reason(output))
+        return "/".join([*folders, stem + ".mp3"])
+
+    def ready(self):
+        """Why the folder on the share can't be opened, or ""."""
+        output = self.smb("ls " + self.remote("*"))
+        return "" if "blocks of size" in output else self.reason(output)
+
+    def probe(self):
+        """Write and delete a small file, for the installer. Returns what is wrong, or ""."""
+        name = f"drs-test-{secrets.token_hex(4)}.part"
+        problem = self.ready()
+        if not problem:
+            output = self.smb(f'put "drs_downloader.py" {self.remote(name)}')
+            if self.size(self.remote(name)) is None:
+                return self.reason(output)
+            output = self.smb(f"del {self.remote(name)}")
+            if self.size(self.remote(name)) is not None:
+                return f"{name} could be written but not deleted: {self.reason(output)}"
+        return problem
+
+    def waiting(self):
+        with self.library.lock:
+            keys = [k for k, e in self.library.saved.items() if e.get("share") == ""]
+        return [k for k in keys if self.library.path_of(k)]
+
+    def check(self):
+        """Copy everything that waits. One file that fails does not hold up the others."""
+        problem = ""
+        keys = self.waiting()
+        if keys:
+            problem = self.ready()
+            if problem:
+                keys = []
+        for key in keys:
+            with self.library.lock:
+                entry = dict(self.library.saved[key])
+            try:
+                where = self.copy(entry)
+            except FileNotFoundError:
+                continue                        # deleted on the page meanwhile
+            except OSError as error:
+                problem = str(error)
+                continue
+            with self.library.lock:
+                self.library.saved[key]["share"] = where
+                write_json(self.library.file, self.library.saved)
+            print(f"copied  {where} to {self.address}")
+        return problem
+
+    def run(self):
+        failures = 0
+        while True:
+            self.wake.clear()
+            try:
+                problem = self.check()
+            except Exception as error:          # one bad round must not end the copying
+                problem = str(error) or type(error).__name__
+            if problem and problem != self.problem:
+                print(f"share {self.address}: {problem}; it will be tried again")
+            self.problem = problem
+            failures = failures + 1 if problem else 0
+            self.wake.wait(min(SHARE_WAIT, SHARE_EVERY * 2 ** min(failures - 1, 10)) if failures else SHARE_EVERY)
 
 
 class Downloads:
@@ -1176,8 +1335,12 @@ class App:
         self.follows = Follows(self.programme, self.downloads)
         self.recorder = Recorder(self.programme, self.follows, self.downloads)
         self.network = Network(root)
+        if os.environ.get("DRS_SHARE", "").strip():
+            self.library.share = Share(self.library, os.environ["DRS_SHARE"], os.environ.get("DRS_SHARE_LOGIN", ""))
 
     def start(self):
+        if self.library.share:
+            threading.Thread(target=self.library.share.run, daemon=True).start()
         threading.Thread(target=self.follows.run, daemon=True).start()
         threading.Thread(target=self.recorder.run, daemon=True).start()
 
@@ -1211,6 +1374,7 @@ class App:
         with self.library.lock:
             saved = {k: v["file"] for k, v in self.library.saved.items()}
             recorded = {k: v["missing_seconds"] for k, v in self.library.saved.items() if v.get("recorded")}
+            shared = {k: v["share"] for k, v in self.library.saved.items() if "share" in v}
             # TEMPORARY speed factor: playing time divided by download time of the attempt that worked
             speed = {k: [v["file_seconds"] / v["download_seconds"], v["attempts"]]
                      for k, v in self.library.saved.items() if v.get("download_seconds")}
@@ -1219,7 +1383,9 @@ class App:
         # The page loads the list again when "version" changes.
         version = f"{self.programme.loaded}/{len(self.programme.others)}/" \
                   f"{max((t for _, t in list(self.programme.others.values())), default=0)}"
-        return {"jobs": self.downloads.view(), "speed": speed, "saved": saved, "deleted": deleted, "recorded": recorded,
+        share = self.library.share
+        return {"shared": shared, "share": share and {"address": share.address, "problem": share.problem},
+                "jobs": self.downloads.view(), "speed": speed, "saved": saved, "deleted": deleted, "recorded": recorded,
                 "test": self.recorder.test, "build": BUILD, "version": version,
                 "busy": self.programme.busy or self.follows.force, "problem": self.programme.problem, "free": shutil.disk_usage(self.library.root).free}
 
@@ -1568,7 +1734,15 @@ def main():
     parser.add_argument("--port", type=int, default=8020)
     parser.add_argument("--no-browser", action="store_true", help="do not open the page")
     parser.add_argument("--check", action="store_true", help="only print the version number")
+    parser.add_argument("--check-share", action="store_true", help="only try to write to the share in DRS_SHARE")
     args = parser.parse_args()
+    if args.check_share:
+        try:
+            problem = Share(argparse.Namespace(root=HERE), os.environ.get("DRS_SHARE", ""), os.environ.get("DRS_SHARE_LOGIN", "")).probe()
+        except (OSError, ValueError) as error:
+            problem = str(error)
+        print(problem or "The share works.")
+        return 1 if problem else 0
     if args.check:
         print(BUILD)
         return 0

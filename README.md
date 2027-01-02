@@ -52,6 +52,17 @@ Only MP3 files that the program saved in the target folder are sent out.
 - Each file is checked against ORF's stated length. Incomplete ones are tried 3 times, then marked as failed.
 - `drs-downloads.json` in the target folder lists what was saved, with both lengths.
 
+## Copy to a Windows share
+
+Off by default, and meant for the Docker version, whose installer asks for it. Every finished download or recording is then also copied to a shared folder.
+
+- Needs `smbclient`, and two environment variables: `DRS_SHARE`, such as `//192.168.1.5/DRSdownloads` or `//192.168.1.5/DRSdownloads/Folder`, and `DRS_SHARE_LOGIN`, a file with the lines `username=`, `password=` and `domain=`.
+- Folders and names are the same as here. A file that is already on the share is never overwritten; the new one gets the time in its name.
+- A file shows up there as `.mp3` only when it is complete. Until then it ends in `.part`.
+- If the server is off, files wait and are copied later, also after a restart. "Saved" shows what is not there yet and why.
+- The file here stays, and deleting it here leaves the copy alone. Shows saved before the share was switched on are not copied.
+- `python3 drs_downloader.py --check-share` tells whether the share can be written to.
+
 ## Speed
 
 ORF sends each file at about 10 times playing speed, so a 30-minute show takes about 3 minutes.
