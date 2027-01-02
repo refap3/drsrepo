@@ -237,12 +237,15 @@ function savedPage() {
     const here = new Set(saved.map(s => s.key)); for (const k of doomed.keys()) if (!here.has(k)) doomed.delete(k);
     list.replaceChildren(); let last = "";
     const all = el("button", "link", "Select all"); all.onclick = () => { for (const s of saved) doomed.set(s.key, s.bytes); sure = false; savedPage(); };
+    const share = status.share;
+    if (share) list.append(el("p", share.problem ? "failed" : "note", share.problem ? `Copying to ${share.address} does not work: ${share.problem}. It will be tried again.`
+      : `Each new show is also copied to ${share.address}. Deleting here leaves that copy alone.`));
     if (saved.length) list.append(all);
     if (!saved.length) list.append(el("p", "note", "Nothing saved yet."));
     for (const s of saved) {
       const at = s.aired.slice(0, 10).replaceAll("-", "");
       if (at !== last) list.append(el("h2", "", dayName(last = at, true)));
-      const item = el("div", "pick"), left = el("div"), label = el("label"), box = el("input"), kind = [s.area === "clone" && "CLONE", s.live && "Recorded live"].filter(Boolean);
+      const item = el("div", "pick"), left = el("div"), label = el("label"), box = el("input"), kind = [s.area === "clone" && "CLONE", s.live && "Recorded live", s.share ? "on the share" : s.share === "" && share && "not on the share yet"].filter(Boolean);
       box.type = "checkbox"; box.id = "f" + s.key; label.htmlFor = box.id; box.checked = doomed.has(s.key);
       box.onchange = () => { box.checked ? doomed.set(s.key, s.bytes) : doomed.delete(s.key); sure = false; trash(); };
       label.append(el("div", "name", s.show), el("div", "text", [s.aired.slice(11, 16), minutes(s.seconds).trim(), Math.round(s.bytes/1e6) + " MB", ...kind].join(", ")));
@@ -504,14 +507,14 @@ async function load(force) {
   draw();
 }
 async function poll() {
-  const old = JSON.stringify([status.jobs, status.saved, status.test]);
-  const version = status.version, was = status.saved;
+  const old = JSON.stringify([status.jobs, status.saved, status.test, status.shared, status.share]);
+  const version = status.version, copies = s => JSON.stringify([s.saved, s.shared, s.share]), was = copies(status);
   status = await api("/api/status"); await checkBuild();
   $("ahead").textContent = status.busy ? "Loading the coming weeks from ORF …" : status.problem ? "Part of the programme could not be loaded: " + status.problem + ". It will be tried again." : "";
   if (data && version !== status.version) return load(false);
-  if (!data || old === JSON.stringify([status.jobs, status.saved, status.test])) return;
+  if (!data || old === JSON.stringify([status.jobs, status.saved, status.test, status.shared, status.share])) return;
   if (view === "follow" && !searching()) draw();
-  if (view === "saved" && !searching() && JSON.stringify(was) !== JSON.stringify(status.saved)) draw();
+  if (view === "saved" && !searching() && was !== copies(status)) draw();
   for (const s of every()) {               // update in place, so the page does not jump
     const right = $("side" + s.id), box = $("s" + s.id);
     if (status.saved["years:" + s.id]) picked.delete(s.id);

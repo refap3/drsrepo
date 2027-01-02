@@ -619,6 +619,83 @@ class Playing(unittest.TestCase):
         self.assertEqual(self.get("years:1", Host="evil.example")[0], 403)
 
 
+class FakeShare(drs.Share):
+    """Stands in for smbclient: does the same commands on a folder."""
+    disk, answer = None, ""         # answer: what a server with a problem says
+
+    def smb(self, *commands):
+        if self.answer:
+            return self.answer
+        output = ""
+        for command in commands:
+            words = [(a or b).replace("\\", "/") for a, b in re.findall(r'"([^"]*)"|(\S+)', command)]
+            path = self.disk / words[1]
+            if words[0] == "mkdir":
+                path.mkdir(exist_ok=True)
+            elif words[0] == "put":
+                (self.disk / words[2]).write_bytes((self.library.root / words[1]).read_bytes())
+            elif words[0] == "rename" and not (self.disk / words[2]).exists():
+                path.rename(self.disk / words[2])
+            elif words[0] == "ls" and not words[1].endswith("*"):
+                output += (f"  {path.name}      A   {path.stat().st_size}  Sat Jan  2 11:00:00 2027\n" if path.exists()
+                           else f"NT_STATUS_NO_SUCH_FILE listing {words[1]}\n")
+        return output + "\n\t\t100 blocks of size 1024. 50 blocks available\n"
+
+
+class Sharing(Downloading):
+    def setUp(self):
+        super().setUp()
+        self.disk = self.root / "server"
+        (self.disk / "Test").mkdir(parents=True)
+        self.share = self.app.library.share = FakeShare(self.app.library, "//192.168.1.5/DRS/Test/", "login")
+        self.share.disk = self.disk
+
+    def there(self):
+        return sorted(p.relative_to(self.disk / "Test").as_posix() for p in self.disk.rglob("*") if p.is_file())
+
+    def fetch(self, number):
+        self.app.downloads.add(self.app.programme.shows[str(number)], "years")
+        self.assertEqual(self.wait()[f"years:{number}"], "saved")
+
+    def test_copied_once_and_kept_here(self):
+        self.app.library.share = None
+        self.fetch(1)                   # saved before the share was switched on
+        self.app.library.share = self.share
+        self.fetch(2)
+        self.assertEqual(self.app.status()["shared"], {"years:2": ""})
+        self.assertEqual(self.share.check(), "")
+        self.assertEqual(self.there(), ["2026/12/30-Nachrichten.mp3"])
+        self.assertEqual(self.app.status()["shared"], {"years:2": "2026/12/30-Nachrichten.mp3"})
+        self.assertTrue(self.app.library.path_of("years:2"))
+        self.assertEqual(self.share.waiting(), [])
+
+    def test_never_overwrites(self):
+        folder = self.disk / "Test/2026/12"
+        folder.mkdir(parents=True)
+        (folder / "30-Nachrichten.mp3").write_bytes(b"from the old DRS")
+        self.fetch(2)
+        self.assertEqual(self.share.check(), "")
+        self.assertEqual((folder / "30-Nachrichten.mp3").read_bytes(), b"from the old DRS")
+        self.assertEqual(self.there(), ["2026/12/30-1205-Nachrichten.mp3", "2026/12/30-Nachrichten.mp3"])
+        self.app.library.saved["years:2"]["share"] = ""     # stopped before the copy was noted
+        self.assertEqual(self.share.check(), "")
+        self.assertEqual(len(self.there()), 2)
+
+    def test_waits_for_the_server(self):
+        self.share.answer = "session setup failed: NT_STATUS_LOGON_FAILURE\n"
+        self.fetch(2)
+        self.assertEqual(self.share.check(), "the server refused the user name or password")
+        again = drs.App(self.root)      # also after a restart
+        again.library.share = self.share
+        self.share.library, self.share.answer = again.library, ""
+        self.assertEqual(self.share.check(), "")
+        self.assertEqual(self.there(), ["2026/12/30-Nachrichten.mp3"])
+
+    def test_addresses_of_shares(self):
+        for bad in ("", "192.168.1.5/DRS", "//192.168.1.5", "//a/b/../c", '//a/b"; del *', "//a/b;c"):
+            self.assertRaises(ValueError, drs.Share, self.app.library, bad, "")
+
+
 class Small(unittest.TestCase):
     def test_vienna_summer_time(self):
         def hour(*when):
